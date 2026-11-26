@@ -208,16 +208,28 @@ def load_qwen35_weights(
     if out_emb is not None and in_emb is not None and getattr(out_emb, "weight", None) is not None and out_emb.weight.is_meta:
         out_emb.weight = in_emb.weight
 
-    # Materialize meta buffers on CPU before _init_weights computes rotary inv_freq, then move to device
+    # Re-instantiate rotary_emb on CPU (never torch.empty!) so inv_freq is exact float32, then move to device
+    inner = getattr(model, "model", model)
+    lm_mod = getattr(inner, "language_model", inner)
+    if hasattr(lm_mod, "rotary_emb") and hasattr(lm_mod, "config"):
+        rot_cls = type(lm_mod.rotary_emb)
+        try:
+            lm_mod.rotary_emb = rot_cls(config=lm_mod.config, device="cpu").to(device)
+        except TypeError:
+            lm_mod.rotary_emb = rot_cls(lm_mod.config).to(device)
+
+    # Materialize any other remaining meta buffers on CPU with zeros before _init_weights
     for mod in model.modules():
         for bn, b in list(mod._buffers.items()):
             if b is not None and b.is_meta:
-                mod._buffers[bn] = torch.empty(b.shape, device="cpu", dtype=b.dtype)
+                mod._buffers[bn] = torch.zeros(b.shape, device="cpu", dtype=b.dtype)
 
     init_fn = getattr(model, "_init_weights", None)
     if init_fn is not None:
         for mod in model.modules():
             if getattr(mod, "_non_persistent_buffers_set", None) and next(mod.parameters(recurse=False), None) is None:
+                if mod is getattr(lm_mod, "rotary_emb", None):
+                    continue
                 init_fn(mod)
 
     for mod in model.modules():
