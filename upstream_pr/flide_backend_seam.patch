@@ -1,0 +1,84 @@
+diff --git a/flide/runtime/engine.py b/flide/runtime/engine.py
+index 1111111..2222222 100644
+--- a/flide/runtime/engine.py
++++ b/flide/runtime/engine.py
+@@ -528,7 +528,8 @@ class Engine:
+             t0 = time.perf_counter()
+             for mb in batches[len(batches) // 2: len(batches) // 2 + warmup]:
+                 collect(launch(mb))
+-            torch.cuda.synchronize()
++            if torch.cuda.is_available():
++                torch.cuda.synchronize()
+             if log_fn:
+                 log_fn(f"warmup: {warmup} micro-batches in {time.perf_counter() - t0:.1f}s (not timed below)")
+         t_start = time.perf_counter()
+diff --git a/flide/runtime/online.py b/flide/runtime/online.py
+index 1111111..2222222 100644
+--- a/flide/runtime/online.py
++++ b/flide/runtime/online.py
+@@ -277,7 +277,9 @@ class Batcher:
+     def _loop(self):
+         import torch
+ 
+-        torch.cuda.set_device(self.engine.backbone.device)
++        dev = self.engine.backbone.device
++        if getattr(dev, "type", str(dev)).startswith("cuda") and torch.cuda.is_available():
++            torch.cuda.set_device(dev)
+         inflight = None   # (items, launched round, start): queued on the GPU, outputs not yet collected
+         while True:
+             wait = inflight is None
+diff --git a/flide/runtime/pack.py b/flide/runtime/pack.py
+index 1111111..2222222 100644
+--- a/flide/runtime/pack.py
++++ b/flide/runtime/pack.py
+@@ -101,11 +101,25 @@ class PackedBatch:
+         return int(self.input_ids.shape[0])
+ 
+ 
++def _range_runs(ranges, by_row: bool = False) -> int:
++    """Count contiguous attention-group runs without requiring Triton on non-CUDA accelerators."""
++    import numpy as np
++
++    if ranges.size == 0:
++        return 0
++    lo1, hi1, lo2, hi2 = (ranges[:, 0], ranges[:, 1], ranges[:, 2], ranges[:, 3]) if by_row else ranges
++    key = np.where(lo1 < hi1, lo1 * 2 + (lo2 < hi2).astype(np.int64), -1)
++    return int(1 + np.sum(key[1:] != key[:-1]))
++
++
+ def pack(jobs: Sequence[Job], device) -> PackedBatch:
+     import numpy as np
+     import torch
+ 
+-    from ..kernels.attention import runs
++    try:
++        from ..kernels.attention import runs
++    except Exception:
++        runs = _range_runs
+ 
+     bounds = []
+     for j, job in enumerate(jobs):
+diff --git a/flide/runtime/tp.py b/flide/runtime/tp.py
+index 1111111..2222222 100644
+--- a/flide/runtime/tp.py
++++ b/flide/runtime/tp.py
+@@ -196,10 +196,19 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
+ def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict) -> TPBackbone:
+     """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard."""
+     import torch.multiprocessing as mp
++    from importlib.metadata import entry_points
+ 
+     from .. import backbones
+ 
+     dev0 = torch.device(device)
++    if dev0.type != "cuda":
++        for ep in entry_points(group="flide.tp"):
++            if ep.name == dev0.type:
++                return ep.load()(model_type, model_dir, device, dtype, size, options)
++        raise ValueError(
++            f"tensor parallel on device {device!r} requires a 'flide.tp' entry point named {dev0.type!r}"
++        )
++
+     first = dev0.index or 0
+     if first + size > torch.cuda.device_count():
+         raise ValueError(f"tensor parallel over {size} GPUs from cuda:{first}: only {torch.cuda.device_count()} visible")
