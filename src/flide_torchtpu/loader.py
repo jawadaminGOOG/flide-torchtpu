@@ -6,8 +6,10 @@ on CPU (or transferring the shard only to TPU), keeps peak HBM low and supports 
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import Any
 
 import torch
 
+from .device import is_tpu_device
 from .kernels.fp8 import FP8, quantize_rows
 
 log = logging.getLogger("flide_torchtpu.loader")
@@ -140,53 +143,62 @@ def load_qwen35_weights(
     filled: set[str] = set()
     nbytes = 0
 
-    for path in checkpoint_files(model_dir):
-        with safe_open(str(path), framework="pt", device="cpu") as f:
-            for key in f.keys():
-                name = key
-                for rx, rep in rules:
-                    name = rx.sub(rep, name)
-                if name.startswith(skip) or name not in targets:
-                    continue
-                t_param = targets[name]
-                src = f.get_tensor(key)
-                if src.dtype == FP8:
-                    scale_key = key + "_scale"
-                    scale = f.get_tensor(scale_key).float() if scale_key in f.keys() else torch.ones(src.shape[0], 1)
-                    if scale.ndim == 1:
-                        scale = scale.unsqueeze(1)
-                    src = (src.float() * scale).to(dtype)
-                else:
-                    src = src.to(dtype)
-
-                # Apply TP cut if active
-                if cuts is not None:
-                    m = where_re.search(name)
-                    if m is not None:
-                        li, sub = int(m.group(1)), m.group(2)
-                        if li < len(cuts) and sub in cuts[li]:
-                            dim, idx = cuts[li][sub]
-                            src = slice_tensor(src, idx, dim)
-
-                if quantize_fp8 and is_fp8_target(name):
-                    q, s = quantize_rows(src)
-                    fp8_store[name] = (q.to(device), s.to(device))
-                    mod_name, pn = name.rsplit(".", 1)
-                    mod = model.get_submodule(mod_name)
-                    setattr(mod, pn, torch.nn.Parameter(torch.empty(q.shape, dtype=dtype, device="meta"), requires_grad=False))
-                    nbytes += q.numel() * q.element_size() + s.numel() * s.element_size()
-                else:
-                    mod_name, pn = name.rsplit(".", 1)
-                    mod = model.get_submodule(mod_name)
-                    dev_t = src.to(device=device, dtype=t_param.dtype if t_param.dtype.is_floating_point else src.dtype)
-                    if pn in mod._parameters:
-                        setattr(mod, pn, torch.nn.Parameter(dev_t, requires_grad=False))
-                    elif pn in mod._buffers:
-                        mod._buffers[pn] = dev_t
+    lock_path = os.environ.get("FLIDE_TPU_LOAD_LOCK", "/tmp/flide_torchtpu_load.lock")
+    lock_f = open(lock_path, "w") if is_tpu_device(device) else None
+    if lock_f is not None:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+    try:
+        for path in checkpoint_files(model_dir):
+            with safe_open(str(path), framework="pt", device="cpu") as f:
+                for key in f.keys():
+                    name = key
+                    for rx, rep in rules:
+                        name = rx.sub(rep, name)
+                    if name.startswith(skip) or name not in targets:
+                        continue
+                    t_param = targets[name]
+                    src = f.get_tensor(key)
+                    if src.dtype == FP8:
+                        scale_key = key + "_scale"
+                        scale = f.get_tensor(scale_key).float() if scale_key in f.keys() else torch.ones(src.shape[0], 1)
+                        if scale.ndim == 1:
+                            scale = scale.unsqueeze(1)
+                        src = (src.float() * scale).to(dtype)
                     else:
-                        t_param.data.copy_(dev_t)
-                    nbytes += dev_t.numel() * dev_t.element_size()
-                filled.add(name)
+                        src = src.to(dtype)
+
+                    # Apply TP cut if active
+                    if cuts is not None:
+                        m = where_re.search(name)
+                        if m is not None:
+                            li, sub = int(m.group(1)), m.group(2)
+                            if li < len(cuts) and sub in cuts[li]:
+                                dim, idx = cuts[li][sub]
+                                src = slice_tensor(src, idx, dim)
+
+                    if quantize_fp8 and is_fp8_target(name):
+                        q, s = quantize_rows(src)
+                        fp8_store[name] = (q.to(device), s.to(device))
+                        mod_name, pn = name.rsplit(".", 1)
+                        mod = model.get_submodule(mod_name)
+                        setattr(mod, pn, torch.nn.Parameter(torch.empty(q.shape, dtype=dtype, device="meta"), requires_grad=False))
+                        nbytes += q.numel() * q.element_size() + s.numel() * s.element_size()
+                    else:
+                        mod_name, pn = name.rsplit(".", 1)
+                        mod = model.get_submodule(mod_name)
+                        dev_t = src.to(device=device, dtype=t_param.dtype if t_param.dtype.is_floating_point else src.dtype)
+                        if pn in mod._parameters:
+                            setattr(mod, pn, torch.nn.Parameter(dev_t, requires_grad=False))
+                        elif pn in mod._buffers:
+                            mod._buffers[pn] = dev_t
+                        else:
+                            t_param.data.copy_(dev_t)
+                        nbytes += dev_t.numel() * dev_t.element_size()
+                    filled.add(name)
+    finally:
+        if lock_f is not None:
+            fcntl.flock(lock_f, fcntl.LOCK_UN)
+            lock_f.close()
 
     if hasattr(model, "tie_weights"):
         model.tie_weights()
