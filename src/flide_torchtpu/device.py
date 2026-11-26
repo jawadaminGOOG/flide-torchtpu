@@ -37,10 +37,10 @@ def synchronize(device: str | torch.device | None = None) -> None:
         if str(device).startswith("cuda") and torch.cuda.is_available():
             torch.cuda.synchronize(device)
         return
-    tpu_mod = getattr(torch, "tpu", None)
-    if tpu_mod is not None and hasattr(tpu_mod, "synchronize"):
-        tpu_mod.synchronize()
-    elif hasattr(torch, "_C") and device is None and torch.cuda.is_available():
+    acc = getattr(torch, "accelerator", None)
+    if acc is not None and hasattr(acc, "synchronize") and acc.is_available():
+        acc.synchronize()
+    elif torch.cuda.is_available():
         torch.cuda.synchronize()
 
 
@@ -48,17 +48,17 @@ def empty_cache(device: str | torch.device | None = None) -> None:
     if device is not None and str(device).startswith("cuda") and torch.cuda.is_available():
         torch.cuda.empty_cache()
         return
-    tpu_mod = getattr(torch, "tpu", None)
-    if tpu_mod is not None and hasattr(tpu_mod, "empty_cache"):
-        tpu_mod.empty_cache()
+    acc = getattr(torch, "accelerator", None)
+    if acc is not None and hasattr(acc, "empty_cache") and acc.is_available():
+        acc.empty_cache()
 
 
 def device_count() -> int:
     ensure_tpu_imported()
-    tpu_mod = getattr(torch, "tpu", None)
-    if tpu_mod is not None and hasattr(tpu_mod, "device_count"):
+    acc = getattr(torch, "accelerator", None)
+    if acc is not None and hasattr(acc, "device_count") and acc.is_available():
         try:
-            return int(tpu_mod.device_count())
+            return int(acc.device_count())
         except Exception:
             pass
     return 0

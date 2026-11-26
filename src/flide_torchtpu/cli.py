@@ -77,9 +77,6 @@ def install_flide_tpu_shims() -> None:
 
         def _safe_set_device(device):
             if is_tpu_device(device):
-                tpu_mod = getattr(torch, "tpu", None)
-                if tpu_mod is not None and hasattr(tpu_mod, "set_device"):
-                    tpu_mod.set_device(device)
                 return
             if torch.cuda.is_available():
                 _orig_set_device(device)
@@ -118,6 +115,16 @@ def install_flide_tpu_shims() -> None:
             return _orig_eager(model_type, backbone)
 
         flide_engine.eager_tokens = _tpu_eager_tokens  # type: ignore[assignment]
+
+        _orig_warmup = flide_engine.Engine.warmup
+
+        def _tpu_warmup(self):
+            if is_tpu_device(getattr(self.backbone, "device", "")):
+                log.info("skipping CUDA packed-eager warmup on TPU (static flat graphs compiled)")
+                return
+            return _orig_warmup(self)
+
+        flide_engine.Engine.warmup = _tpu_warmup  # type: ignore[method-assign]
     except Exception as exc:
         log.debug("eager_tokens shim skipped: %s", exc)
 
