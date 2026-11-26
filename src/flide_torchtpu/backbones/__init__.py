@@ -6,14 +6,24 @@ from .qwen35 import Qwen35Tpu
 
 
 def register_qwen35():
-    """Entry-point target for `[project.entry-points."flide.backbones"]`.
-
-    Returns `Qwen35Tpu` when TPU is available (or `FLIDE_BACKEND=tpu`),
-    otherwise raises a benign skip so CUDA hosts continue using built-in `Qwen35`.
-    """
+    """Programmatic helper returning `Qwen35Tpu` only when TPU backend is enabled."""
     if not is_tpu_backend_enabled():
         raise RuntimeError("TPU backend disabled (no TPU detected and FLIDE_BACKEND != tpu)")
     return Qwen35Tpu
+
+
+def __getattr__(name: str):
+    """PEP-562 entry-point target (`flide_torchtpu.backbones:ActiveQwen35Tpu`).
+
+    `flide.backbones._load()` calls `register(ep.load())` expecting a `Backbone` subclass.
+    Raising `ImportError` on non-TPU hosts lets CUDA hosts skip this plugin cleanly and
+    keep Flide's built-in CUDA `Qwen35` backbone untouched.
+    """
+    if name == "ActiveQwen35Tpu":
+        if not is_tpu_backend_enabled():
+            raise ImportError("flide-torchtpu inactive on non-TPU host (set FLIDE_BACKEND=tpu to force)")
+        return Qwen35Tpu
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = ["Qwen35Tpu", "register_qwen35"]

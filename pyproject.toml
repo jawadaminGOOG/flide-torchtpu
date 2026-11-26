@@ -25,7 +25,7 @@ dev = [
 flide-tpu = "flide_torchtpu.cli:main"
 
 [project.entry-points."flide.backbones"]
-qwen3_5_tpu = "flide_torchtpu.backbones:register_qwen35"
+qwen3_5_tpu = "flide_torchtpu.backbones:ActiveQwen35Tpu"
 
 [project.entry-points."flide.tp"]
 tpu = "flide_torchtpu.device:launch_tpu_tp"
