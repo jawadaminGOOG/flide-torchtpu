@@ -59,6 +59,12 @@ def _get_xla_fp8_op() -> Callable:
             y = y * x_scale * w_s[None, :]
             return y.astype(x.dtype)
 
+        _fp8_mm_jax.__annotations__ = {
+            "x": jax.Array,
+            "w_q": jax.Array,
+            "w_s": jax.Array,
+            "return": jax.Array,
+        }
         op = pallas.jax_op("flide_tpu::fp8_rowwise_mm", _fp8_mm_jax)
 
         def _fake(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:

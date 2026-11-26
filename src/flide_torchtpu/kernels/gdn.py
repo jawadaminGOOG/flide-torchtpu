@@ -480,6 +480,22 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
 
             op_name = f"flide_tpu::gdn_scan_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}"
 
+        _jax_gdn_two_pass.__annotations__ = {
+            "qkv": jax.Array,
+            "b": jax.Array,
+            "a": jax.Array,
+            "conv_weight": jax.Array,
+            "a_log": jax.Array,
+            "dt_bias": jax.Array,
+            "prefix_cu": jax.Array,
+            "prefix_lens": jax.Array,
+            "n_prefixes": jax.Array,
+            "branch_cu": jax.Array,
+            "branch_lens": jax.Array,
+            "branch_h0": jax.Array,
+            "n_branches": jax.Array,
+            "return": jax.Array,
+        }
         op = pallas.jax_op(op_name, _jax_gdn_two_pass)
 
         def _fake(qkv, *args):

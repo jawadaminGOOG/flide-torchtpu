@@ -134,6 +134,13 @@ def _get_tpu_fork_attn_op(hq: int, hkv: int, head_dim: int, scaling: float, k_bl
             out = acc_fin / jnp.where(l_fin > 0.0, l_fin, 1.0)[..., None]
             return out.reshape(T, hq, head_dim).astype(q.dtype)
 
+        _fork_attn_jax.__annotations__ = {
+            "q": jax.Array,
+            "k": jax.Array,
+            "v": jax.Array,
+            "ranges": jax.Array,
+            "return": jax.Array,
+        }
         op = pallas.jax_op(f"flide_tpu::fork_attn_{hq}_{hkv}_{head_dim}_{k_block}", _fork_attn_jax)
 
         def _fake(q, k, v, ranges):
