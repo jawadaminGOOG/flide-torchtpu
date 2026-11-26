@@ -32,8 +32,8 @@ log = logging.getLogger("flide_torchtpu.fork_attention")
 _ATTN_OPS: dict = {}
 _ATTN_LOCK = threading.Lock()
 _NEG_INF = -1.0e30
-_PALLAS_BLOCK_Q = 128
-_PALLAS_BLOCK_K = 128
+_PALLAS_BLOCK_Q = 256
+_PALLAS_BLOCK_K = 512
 
 
 def build_block_sparse_plan_np(
@@ -266,7 +266,11 @@ def _make_tpu_pallas_fork_attn_op(
     block_q: int = _PALLAS_BLOCK_Q,
     block_k: int = _PALLAS_BLOCK_K,
 ) -> Callable:
-    """Custom TPU Mosaic Pallas block-sparse VMEM-skip Fork Attention kernel."""
+    """Custom TPU Mosaic Pallas block-sparse VMEM-skip Fork Attention kernel.
+
+    Shares K/V VMEM tiles across the entire GQA query-head group (`grid=(Hkv, NQ, NK)`)
+    with large TPU-native tiles (`256x512`) and SMEM block-sparse DMA elision.
+    """
     import jax
     import jax.numpy as jnp
     from jax import lax
@@ -276,6 +280,7 @@ def _make_tpu_pallas_fork_attn_op(
 
     groups = hq // hkv
     dp = ((head_dim + 127) // 128) * 128
+    align_t = max(block_q, block_k)
 
     def _pallas_fork_attn_core(
         q: jax.Array,
@@ -291,21 +296,25 @@ def _make_tpu_pallas_fork_attn_op(
         _scaling: float,
         _bq: int,
         _bk: int,
+        _align_t: int,
     ) -> jax.Array:
         T = q.shape[0]
-        pad_t = (_bq - (T % _bq)) % _bq
+        pad_t = (_align_t - (T % _align_t)) % _align_t
         Tp = T + pad_t
         pad_d = _dp - _head_dim
         nq = Tp // _bq
         nk = Tp // _bk
+        bk_reps = _bk // 128
+        dp_reps = _dp // 128
 
         q_p = jnp.pad(q, ((0, pad_t), (0, 0), (0, pad_d))) if (pad_t or pad_d) else q
         k_p = jnp.pad(k, ((0, pad_t), (0, 0), (0, pad_d))) if (pad_t or pad_d) else k
         v_p = jnp.pad(v, ((0, pad_t), (0, 0), (0, pad_d))) if (pad_t or pad_d) else v
 
-        q_h = jnp.transpose(q_p, (1, 0, 2))  # [Hq, Tp, Dp]
-        k_h = jnp.transpose(k_p, (1, 0, 2))  # [Hkv, Tp, Dp]
-        v_h = jnp.transpose(v_p, (1, 0, 2))  # [Hkv, Tp, Dp]
+        # Layout: q_g [Hkv, groups, Tp, Dp], k_h/v_h [Hkv, Tp, Dp]
+        q_g = jnp.transpose(q_p.reshape(Tp, _hkv, _groups, _dp), (1, 2, 0, 3))
+        k_h = jnp.transpose(k_p, (1, 0, 2))
+        v_h = jnp.transpose(v_p, (1, 0, 2))
 
         ranges_p = jnp.pad(ranges.astype(jnp.int32), ((0, 0), (0, pad_t))) if pad_t else ranges.astype(jnp.int32)
 
@@ -328,11 +337,11 @@ def _make_tpu_pallas_fork_attn_op(
         prev_active = lax.associative_scan(jnp.maximum, jnp.where(blk_mask > 0, k_ar, -1), axis=-1)
         k_idx = jnp.where(prev_active >= 0, prev_active, first_active).astype(jnp.int32)
 
-        # Broadcast per-query spans to native TPU (Tp, 128) VMEM layout (DMA'd once per Q-block)
-        lo1_2d = jnp.broadcast_to(ranges_p[0][:, None], (Tp, _bk))
-        hi1_2d = jnp.broadcast_to(ranges_p[1][:, None], (Tp, _bk))
-        lo2_2d = jnp.broadcast_to(ranges_p[2][:, None], (Tp, _bk))
-        hi2_2d = jnp.broadcast_to(ranges_p[3][:, None], (Tp, _bk))
+        # Compact (Tp, 128) VMEM layout (DMA'd once per Q-block, expanded in VMEM only on partial blocks)
+        lo1_2d = jnp.broadcast_to(ranges_p[0][:, None], (Tp, 128))
+        hi1_2d = jnp.broadcast_to(ranges_p[1][:, None], (Tp, 128))
+        lo2_2d = jnp.broadcast_to(ranges_p[2][:, None], (Tp, 128))
+        hi2_2d = jnp.broadcast_to(ranges_p[3][:, None], (Tp, 128))
 
         def _kernel(
             blk_mask_ref,
@@ -355,114 +364,118 @@ def _make_tpu_pallas_fork_attn_op(
 
             @pl.when(k_step == 0)
             def _init():
-                m_scratch[...] = jnp.full((_bq, 128), _NEG_INF, dtype=jnp.float32)
-                l_scratch[...] = jnp.zeros((_bq, 128), dtype=jnp.float32)
-                o_scratch[...] = jnp.zeros((_bq, _dp), dtype=jnp.float32)
+                m_scratch[...] = jnp.full((_groups, _bq, 128), _NEG_INF, dtype=jnp.float32)
+                l_scratch[...] = jnp.zeros((_groups, _bq, 128), dtype=jnp.float32)
+                o_scratch[...] = jnp.zeros((_groups, _bq, _dp), dtype=jnp.float32)
 
             m_type = blk_mask_ref[q_blk, k_step]
 
-            def _accumulate(scores):
-                v_tile = v_ref[...]
-                m_prev = m_scratch[...]
-                l_prev = l_scratch[...]
-                o_prev = o_scratch[...]
+            def _update_group(g_idx, k_tile, v_tile, vis_mask):
+                scores = (
+                    lax.dot_general(
+                        q_ref[g_idx],
+                        k_tile,
+                        dimension_numbers=(((1,), (1,)), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    )
+                    * _scaling
+                )
+                if vis_mask is not None:
+                    scores = jnp.where(vis_mask, scores, _NEG_INF)
+
+                m_prev = m_scratch[g_idx]
+                l_prev = l_scratch[g_idx]
+                o_prev = o_scratch[g_idx]
 
                 blk_max = jnp.broadcast_to(jnp.max(scores, axis=1, keepdims=True), (_bq, 128))
                 m_new = jnp.maximum(m_prev, blk_max)
                 valid_m = m_new > (_NEG_INF * 0.5)
                 alpha = jnp.where(valid_m, jnp.exp(m_prev - m_new), 0.0)
-                p = jnp.where(scores > (_NEG_INF * 0.5), jnp.exp(scores - m_new), 0.0)
+                m_new_k = m_new if bk_reps == 1 else jnp.concatenate([m_new] * bk_reps, axis=1)
+                p = jnp.where(scores > (_NEG_INF * 0.5), jnp.exp(scores - m_new_k), 0.0)
                 l_new = l_prev * alpha + jnp.broadcast_to(jnp.sum(p, axis=1, keepdims=True), (_bq, 128))
 
-                alpha_d = alpha if _dp == 128 else jnp.concatenate([alpha] * (_dp // 128), axis=1)
+                alpha_d = alpha if dp_reps == 1 else jnp.concatenate([alpha] * dp_reps, axis=1)
                 pv = lax.dot_general(
                     p.astype(v_tile.dtype),
                     v_tile,
                     dimension_numbers=(((1,), (0,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
-                o_scratch[...] = o_prev * alpha_d + pv
-                m_scratch[...] = m_new
-                l_scratch[...] = l_new
+                o_scratch[g_idx] = o_prev * alpha_d + pv
+                m_scratch[g_idx] = m_new
+                l_scratch[g_idx] = l_new
 
             @pl.when(m_type == 2)
             def _full_block():
-                scores = (
-                    lax.dot_general(
-                        q_ref[...],
-                        k_ref[...],
-                        dimension_numbers=(((1,), (1,)), ((), ())),
-                        preferred_element_type=jnp.float32,
-                    )
-                    * _scaling
-                )
-                _accumulate(scores)
+                k_tile = k_ref[...]
+                v_tile = v_ref[...]
+                for g_idx in range(_groups):
+                    _update_group(g_idx, k_tile, v_tile, None)
 
             @pl.when(m_type == 1)
             def _partial_block():
-                scores = (
-                    lax.dot_general(
-                        q_ref[...],
-                        k_ref[...],
-                        dimension_numbers=(((1,), (1,)), ((), ())),
-                        preferred_element_type=jnp.float32,
-                    )
-                    * _scaling
-                )
+                k_tile = k_ref[...]
+                v_tile = v_ref[...]
+                lo1_k = lo1_ref[...] if bk_reps == 1 else jnp.concatenate([lo1_ref[...]] * bk_reps, axis=1)
+                hi1_k = hi1_ref[...] if bk_reps == 1 else jnp.concatenate([hi1_ref[...]] * bk_reps, axis=1)
+                lo2_k = lo2_ref[...] if bk_reps == 1 else jnp.concatenate([lo2_ref[...]] * bk_reps, axis=1)
+                hi2_k = hi2_ref[...] if bk_reps == 1 else jnp.concatenate([hi2_ref[...]] * bk_reps, axis=1)
                 kb = k_step * _bk + lax.broadcasted_iota(jnp.int32, (_bq, _bk), 1)
-                vis = ((kb >= lo1_ref[...]) & (kb < hi1_ref[...])) | ((kb >= lo2_ref[...]) & (kb < hi2_ref[...]))
-                scores = jnp.where(vis, scores, _NEG_INF)
-                _accumulate(scores)
+                vis = ((kb >= lo1_k) & (kb < hi1_k)) | ((kb >= lo2_k) & (kb < hi2_k))
+                for g_idx in range(_groups):
+                    _update_group(g_idx, k_tile, v_tile, vis)
 
             @pl.when(k_step == nk - 1)
             def _finalize():
-                l_fin = l_scratch[...]
-                l_safe = jnp.where(l_fin > 0.0, l_fin, 1.0)
-                l_d = l_safe if _dp == 128 else jnp.concatenate([l_safe] * (_dp // 128), axis=1)
-                o_ref[...] = (o_scratch[...] / l_d).astype(o_ref.dtype)
+                for g_idx in range(_groups):
+                    l_fin = l_scratch[g_idx]
+                    l_safe = jnp.where(l_fin > 0.0, l_fin, 1.0)
+                    l_d = l_safe if dp_reps == 1 else jnp.concatenate([l_safe] * dp_reps, axis=1)
+                    o_ref[g_idx] = (o_scratch[g_idx] / l_d).astype(o_ref.dtype)
 
-        def _q_map(h, qb, kb, bm, ki):
+        def _q_map(hkv_i, qb, kb, bm, ki):
             del kb, bm, ki
-            return (h, qb, 0)
+            return (hkv_i, 0, qb, 0)
 
-        def _kv_map(h, qb, kb, bm, ki):
+        def _kv_map(hkv_i, qb, kb, bm, ki):
             del bm
-            kv_h = h if _groups == 1 else (h // _groups)
-            return (kv_h, ki[qb, kb], 0)
+            return (hkv_i, ki[qb, kb], 0)
 
-        def _r_map(h, qb, kb, bm, ki):
-            del h, kb, bm, ki
+        def _r_map(hkv_i, qb, kb, bm, ki):
+            del hkv_i, kb, bm, ki
             return (qb, 0)
 
-        out_h = pl.pallas_call(
+        out_g = pl.pallas_call(
             _kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2,
-                grid=(_hq, nq, nk),
+                grid=(_hkv, nq, nk),
                 in_specs=[
-                    pl.BlockSpec((None, _bq, _dp), _q_map),
+                    pl.BlockSpec((None, _groups, _bq, _dp), _q_map),
                     pl.BlockSpec((None, _bk, _dp), _kv_map),
                     pl.BlockSpec((None, _bk, _dp), _kv_map),
-                    pl.BlockSpec((_bq, _bk), _r_map),
-                    pl.BlockSpec((_bq, _bk), _r_map),
-                    pl.BlockSpec((_bq, _bk), _r_map),
-                    pl.BlockSpec((_bq, _bk), _r_map),
+                    pl.BlockSpec((_bq, 128), _r_map),
+                    pl.BlockSpec((_bq, 128), _r_map),
+                    pl.BlockSpec((_bq, 128), _r_map),
+                    pl.BlockSpec((_bq, 128), _r_map),
                 ],
-                out_specs=pl.BlockSpec((None, _bq, _dp), _q_map),
+                out_specs=pl.BlockSpec((None, _groups, _bq, _dp), _q_map),
                 scratch_shapes=[
-                    pltpu.VMEM((_bq, 128), jnp.float32),
-                    pltpu.VMEM((_bq, 128), jnp.float32),
-                    pltpu.VMEM((_bq, _dp), jnp.float32),
+                    pltpu.VMEM((_groups, _bq, 128), jnp.float32),
+                    pltpu.VMEM((_groups, _bq, 128), jnp.float32),
+                    pltpu.VMEM((_groups, _bq, _dp), jnp.float32),
                 ],
             ),
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel", "parallel", "arbitrary"),
             ),
-            out_shape=jax.ShapeDtypeStruct((_hq, Tp, _dp), q.dtype),
-            name=f"flide_pallas_fork_attn_{_hq}_{_hkv}_{_dp}",
-        )(blk_mask, k_idx, q_h, k_h, v_h, lo1_2d, hi1_2d, lo2_2d, hi2_2d)
+            out_shape=jax.ShapeDtypeStruct((_hkv, _groups, Tp, _dp), q.dtype),
+            name=f"flide_pallas_fork_attn_{_hq}_{_hkv}_{_dp}_{_bq}x{_bk}",
+        )(blk_mask, k_idx, q_g, k_h, v_h, lo1_2d, hi1_2d, lo2_2d, hi2_2d)
 
-        out_t = jnp.transpose(out_h, (1, 0, 2))
+        # [Hkv, groups, Tp, Dp] -> [Tp, Hkv, groups, Dp] -> [T, Hq, head_dim]
+        out_t = jnp.transpose(out_g, (2, 0, 1, 3)).reshape(Tp, _hq, _dp)
         return out_t[:T, :, :_head_dim]
 
     wrapped = functools.partial(
@@ -475,6 +488,7 @@ def _make_tpu_pallas_fork_attn_op(
         _scaling=float(scaling),
         _bq=block_q,
         _bk=block_k,
+        _align_t=align_t,
     )
     op = tpallas.jax_op(f"pallas::flide_fork_attn_mosaic_{hq}_{hkv}_{head_dim}_{block_q}_{block_k}", wrapped)
 
