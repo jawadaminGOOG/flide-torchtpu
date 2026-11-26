@@ -1,44 +1,46 @@
-# RFC-001: Out-of-Tree Accelerator Plugin Support & TorchTPU Backend for Flide
+# RFC-001: Out-of-Tree Accelerator Plugin Support and TorchTPU Backend for Flide
 
-- **Target Repository:** `OmniJev/Flide` (Apache-2.0)
-- **Companion Plugin Repository:** `flide-torchtpu` (Apache-2.0)
-- **Status:** Draft v0.2 (Accompanied by a minimal upstream patch and `DecisionX` benchmark validation)
-- **Author:** Community proposal (open-source, vendor-neutral)
+- **Author:** Jawad Amin
+- **Affiliation / Disclaimer:** Independent open-source community contribution. Not affiliated with, sponsored by, or endorsed by Google or any hardware vendor program.
+- **Target Repository:** [OmniJev/Flide](https://github.com/OmniJev/Flide) (Apache-2.0)
+- **Companion Plugin Repository:** [jawadaminGOOG/flide-torchtpu](https://github.com/jawadaminGOOG/flide-torchtpu) (Apache-2.0)
+- **Benchmarking Suite:** [jawadaminGOOG/DecisionX](https://github.com/jawadaminGOOG/DecisionX) (Apache-2.0)
+- **Status:** Draft v0.3 (Published alongside `flide-torchtpu` v0.1 and the companion upstream PR)
 
 ---
 
 ## 1. Executive Summary
 
-`Flide` has become the reference open-source serving engine for **System-One decision models** — exposing the `/v1/systemone` API, exact shared-state forking, multi-request flat batching, and 28+ decision model families through a clean, composable architecture.
+[Flide](https://github.com/OmniJev/Flide) is an emerging open-source serving engine for **System-One decision models**, exposing the `/v1/systemone` API, shared-state forking, multi-request flat batching, and support for multiple decision-model families.
 
-Today, however, serving on non-CUDA accelerators such as **Google Cloud TPUs (`torch_tpu`)** is blocked by only four small CUDA-specific assumptions in the core runtime, even though Flide **already ships an out-of-tree backbone entry-point system** and over 85% of the codebase is completely device-agnostic.
+Today, running `flide serve` on non-CUDA accelerators such as Google Cloud TPUs (`torch_tpu`) is prevented by four unconditional CUDA/Triton assumptions in the core runtime, even though Flide already exposes an out-of-tree backbone entry-point hook (`flide.backbones`).
 
-This RFC proposes:
-1. **A tiny (~40-line) device-agnostic hygiene PR to `OmniJev/Flide`** that guards four CUDA/Triton assumptions in the runtime and allows out-of-tree accelerator plugins to register seamlessly — with **zero new dependencies**, **zero overhead**, and **zero behavioral change** on NVIDIA CUDA.
-2. **A companion out-of-tree Apache-2.0 plugin (`flide-torchtpu`)** that uses Flide's existing backbone entry-point contract to bring **exact multi-request state forking, continuous flat batching, BF16 & FP8 precision, and tensor/data parallelism** to Cloud TPU for the Qwen3.5 backbone family (`OmniJev/OneJev1.6-4B`, `jaredpalmer/kev-27b`, `Drex`, `JevAny`, and future Qwen3.5 decision models).
-
----
-
-## 2. Why Flide Maps Naturally to TPU and XLA
-
-At first glance, porting a CUDA-first inference server to TPU often requires rewriting the scheduler and batcher. Flide is an exception because its core serving design already aligns with how XLA and TPU matrix units execute best:
-
-- **Static-shape flat streams:** Flide's online batcher packs concurrent requests into fixed-length flat streams drawn from a length ladder, eliminating dynamic control flow per step. On CUDA this feeds CUDA Graphs; on TPU the exact same flat-stream contract feeds static-shape `torch.compile` XLA graphs with zero recompilation churn.
-- **Clean separation of formats, heads, and backbones:** Prompt rendering, tokenizer caching, `/v1/systemone` validation, cyclic debiasing, slot/pointer readouts, and HTTP admission control live entirely outside the accelerator layer. One TPU backbone implementation immediately unlocks every System-One format built on that architecture.
-- **Exact fork isolation as a first-class invariant:** Flide already represents each token's visible prefix and branch spans explicitly, making it straightforward to implement exact fork attention and two-pass recurrent state forking on TPU without cross-branch or cross-request leakage.
+This RFC accompanies two concrete deliverables:
+1. **A focused upstream PR to `OmniJev/Flide`** that guards those four CUDA/Triton assumptions in the runtime and adds a `flide.tp` entry-point dispatch hook for non-CUDA tensor parallelism — introducing zero new dependencies and preserving existing CUDA behavior unchanged.
+2. **An out-of-tree Apache-2.0 plugin ([flide-torchtpu](https://github.com/jawadaminGOOG/flide-torchtpu))** implementing the Qwen3.5 backbone on TorchTPU with multi-request flat batching, two-pass state forking, BF16 and row-wise FP8 precision, and distributed tensor/data parallelism (`OmniJev/OneJev1.6-4B`, `jaredpalmer/kev-27b`, and other Qwen3.5 decision models).
 
 ---
 
-## 3. Architecture: Keep Core Thin, Keep Accelerator Logic Out-of-Tree
+## 2. How Flide Maps to TPU and XLA
 
-Rather than adding TPU or JAX dependencies to `OmniJev/Flide`, this proposal follows the proven out-of-tree plugin pattern used across the PyTorch and vLLM ecosystems:
+Flide separates HTTP serving, format prompt planning, readout heads, and request scheduling from accelerator-specific backbone execution. That separation maps onto TPU and XLA execution along three structural lines:
+
+- **Fixed-length flat streams:** Flide's online batcher packs concurrent requests into a flat token stream padded to a static length drawn from a length ladder. On CUDA this feeds CUDA Graphs; on TPU the same flat-stream contract feeds static-shape `torch.compile(backend="tpu")` XLA graphs without dynamic-shape recompilation on every request.
+- **Shared format and head layers:** Prompt templates, tokenizer caches, `/v1/systemone` request/response schemas, cyclic debiasing, and slot/pointer readout heads execute outside the backbone. Implementing one TorchTPU backbone (`qwen3_5` / `qwen3_5_text`) enables all Flide formats built on that backbone.
+- **Explicit fork-span metadata:** Flide represents every token's visible prefix and branch ranges explicitly rather than relying on implicit autoregressive KV-cache assumptions, allowing TPU attention and recurrent-state kernels to enforce branch and cross-request isolation directly.
+
+---
+
+## 3. Architecture: Core Runtime Seam vs. Out-of-Tree Plugin
+
+To keep `OmniJev/Flide` free of TPU, JAX, or Pallas dependencies, all accelerator-specific code lives in the external `flide-torchtpu` package and registers via standard Python entry points:
 
 ```mermaid
 flowchart TB
     subgraph CORE["OmniJev/Flide Core (CUDA Default, Zero New Dependencies)"]
-        API["HTTP API & Formats<br/>(/v1/systemone, 28+ Model Families)"]
+        API["HTTP API & Model Formats<br/>(/v1/systemone, OneJev, Kev, Drex, etc.)"]
         RT["Device-Agnostic Runtime<br/>(Engine, Online Batcher, Scheduler)"]
-        EP["Existing Plugin Entry Points<br/>(flide.backbones + Backend Dispatch)"]
+        EP["Entry-Point Hooks<br/>(flide.backbones + flide.tp)"]
     end
 
     subgraph CUDA["Built-In CUDA Backends (Unchanged)"]
@@ -47,9 +49,9 @@ flowchart TB
 
     subgraph TPU["External Package: flide-torchtpu (Apache-2.0)"]
         TB["Qwen3.5 TorchTPU Backbone<br/>(BF16 + Row-Wise FP8)"]
-        TG["Static-Bucket Flat Graphs<br/>(torch.compile, 7 Buckets up to 20k)"]
+        TG["Static-Bucket Flat Graphs<br/>(torch.compile, Buckets up to 20k)"]
         TK["TPU Kernels<br/>(Dual-Path GDN + O(T) Fork Attention)"]
-        TD["Distributed TP & Multi-Replica DP"]
+        TD["tpu_dist TP & Multi-Replica DP"]
     end
 
     API --> RT
@@ -61,59 +63,103 @@ flowchart TB
     TB --> TD
 ```
 
-### The Only Four Core Touchpoints Needed in `OmniJev/Flide`
+### Runtime Touchpoints in `OmniJev/Flide`
 
-Inspecting Flide's current release shows that nearly every GPU memory query, CUDA event, and synchronization call in the engine is already guarded when running on non-CUDA devices. Only four small spots assume CUDA unconditionally:
+The accompanying upstream patch modifies four spots in Flide's core runtime:
 
-| Runtime Area | Current Assumption | Proposed Hygiene Fix | Impact on CUDA |
+| Runtime Component | Current Behavior | Change in Upstream PR | CUDA Impact |
 | :--- | :--- | :--- | :--- |
-| **Online Batcher Thread** | Calls CUDA device binding unconditionally at worker thread startup | Bind device only when the active device is CUDA (or delegate to a device hook) | Identical behavior |
-| **Micro-Batch Packer** | Imports a tiny pure-arithmetic run-count helper from a Triton kernel module | Move the run-count helper out of the Triton module so packing never requires Triton | Identical behavior |
-| **Offline Warmup Sync** | Calls CUDA synchronize unconditionally after warmup micro-batches | Guard with device-availability check (matching the end-of-forward sync 20 lines later) | Identical behavior |
-| **Tensor-Parallel Launcher** | Hardcodes NCCL and CUDA device indexing when launching worker ranks | Allow non-CUDA devices to dispatch to a registered distributed launcher hook | Identical behavior |
-
-All four changes together are roughly 40 lines of Python with zero runtime overhead on the hot path.
+| **Online Batcher Thread** | Calls `torch.cuda.set_device(...)` unconditionally in the worker loop | Guard with `dev.type == "cuda"` and `torch.cuda.is_available()` | Unchanged |
+| **Micro-Batch Packer** | Imports `runs()` from the Triton attention kernel module | Fall back to a pure-NumPy run counter when Triton is not installed | Unchanged |
+| **Offline Warmup Sync** | Calls `torch.cuda.synchronize()` unconditionally after warmup | Guard with `torch.cuda.is_available()` (matching end-of-forward sync) | Unchanged |
+| **Tensor-Parallel Launcher** | Hardcodes NCCL and CUDA device indexing for `--tp > 1` | Dispatch non-CUDA devices to a matching `flide.tp` entry point | Unchanged |
 
 ---
 
-## 4. Key TPU Design Choices in `flide-torchtpu`
+## 4. Multi-Request State Forking and Continuous Flat Batching in `flide-torchtpu`
 
-Four engineering constraints distinguish high-throughput TPU serving from CUDA serving and shape the companion plugin:
+A System-One request consists of one shared context prefix followed by `Q` independent decision questions (branches). To saturate TPU matrix units across both large models (`27B`) and smaller low-latency models (`4B`) under concurrent load, `flide-torchtpu` implements Flide's full multi-request flat-graph contract (`run_flat`).
 
-1. **Coarse Static Bucket Ladder Covering 16k+ Contexts:**
-   - CUDA Graph capture takes tens of milliseconds per shape, allowing fine-grained ladders of 30+ stream lengths. XLA compilation takes seconds per unique shape, so the TPU flat-graph ladder uses seven coarse buckets spanning 512 through 20,480 tokens.
-   - Extending the top bucket to 20,480 tokens allows full 16k-context, 15-question audit bundles (~18.3k total tokens) to run entirely inside the compiled flat path rather than falling back to eager execution.
-2. **Fork-Safe Two-Pass Gated DeltaNet with O(1) Compile Time:**
-   - Unrolled per-chunk Python loops stall XLA compilation at long contexts, and naive matrix-doubling solvers lose numerical stability on correlated keys.
-   - `flide-torchtpu` executes linear-attention layers in two fork-safe passes: Pass 1 processes all prefixes in the flat batch and saves each request's terminal convolution and recurrent states; a vectorized gather copies each prefix's state into dedicated per-branch slots so sibling branches never clobber one another; Pass 2 evaluates all branches in parallel.
-   - When Pallas TPU Gated DeltaNet kernels are present in the environment, the plugin dispatches to them automatically; otherwise it falls back seamlessly to a standalone scanned triangular-solve implementation with constant compile time and zero extra dependencies.
-3. **O(T)-Memory Tiled Fork Attention:**
-   - Materializing a dense quadratic attention mask at 20k tokens consumes hundreds of megabytes per batch. Instead, the TPU fork-attention kernel streams keys in fixed blocks and computes each query's visible prefix and branch spans on the fly with online float32 softmax accumulation, preserving exact bit-level isolation across concurrent requests and sibling branches.
-4. **Row-Wise FP8 Compatibility:**
-   - The plugin mirrors Flide's exact FP8 quantization contract — per-output-row 8-bit floating-point decoder weights paired with dynamic per-token activation scaling, while keeping the sensitive Gated DeltaNet gate projections in 16-bit precision — enabling direct apples-to-apples quality and throughput comparisons across GPU and TPU.
+### Flat Stream Layout
+
+Flide's online batcher groups up to `R` concurrent requests (`1 <= R <= 64`) into a single flat token stream padded to the next static bucket `T` (`T in {512, 1024, 2048, 4096, 8192, 16384, 20480}`):
+
+```mermaid
+flowchart LR
+    subgraph STREAM["Static Flat Token Stream (Length T)"]
+        P0["Req 0 Prefix"] --> P1["Req 1 Prefix"] --> B00["Req 0 Q0..Q4"] --> B10["Req 1 Q0..Q14"] --> PAD["Self-Masked Padding"]
+    end
+
+    subgraph GDN["Gated DeltaNet Layers (3 of 4)"]
+        G1["Pass 1: Prefixes<br/>Fresh Zero Init -> Slots 1..P"]
+        G2["Fork Gather via h0<br/>Copy Parent State -> Dedicated Branch Slots 1..B"]
+        G3["Pass 2: Branches (when B > 0)<br/>Independent Forward per Branch"]
+        G1 --> G2 --> G3
+    end
+
+    subgraph ATTN["Full-Attention Layers (1 of 4)"]
+        A1["Per-Token Dual Ranges (lo1, hi1, lo2, hi2)<br/>Tiled O(T) Online-Softmax Scan"]
+    end
+
+    STREAM --> GDN
+    STREAM --> ATTN
+```
+
+### How Exact Isolation Is Maintained
+
+1. **Two-Pass Fork-Safe Gated DeltaNet (Linear Attention):**
+   - **Pass 1 (Prefixes):** Executes all active prefixes contiguously from zero initial state and writes each request `j`'s terminal convolution window and recurrent state into prefix slot `j + 1` (reserving slot `0` as a null block).
+   - **Fork Gather:** A vectorized gather maps every branch `b` to its parent request `h0[b]` and copies `(conv_state[h0[b] + 1], recurrent_state[h0[b] + 1])` into a **dedicated, non-overlapping branch slot `b + 1`**. This guarantees sibling branches sharing a prefix never mutate one another's initial recurrent state in place.
+   - **Pass 2 (Branches):** Executes all active branches in one kernel pass starting from their dedicated forked states, guarded by `n_branches > 0` so single-branch (`Q = 1`) requests skip Pass 2 completely.
+2. **Range-Masked Fork Attention (Full Attention):**
+   - Every token `t` carries four integer indices `(lo1, hi1, lo2, hi2)` defining its visible prefix span `[lo1, hi1)` and branch span `[lo2, hi2)` (supporting causal, block-bidirectional, and prefix-bidirectional plans).
+   - Padding tokens at `[real_tokens, T)` attend exclusively to themselves (`[t, t + 1)`), preventing padding contamination.
+   - Keys are streamed in fixed tiles (`K_BLOCK = 256`) with float32 online softmax accumulation so no quadratic `[T, T]` mask tensor is materialized in HBM.
+3. **Flexible Readouts:**
+   - Final hidden states are gathered at static index buffer `reads` and sliced to the batch's exact read count before handing off to Flide's format heads — supporting single-position slot readouts (`OneJev`) and multi-position pointer readouts (`Kev`, `Drex`) through the same compiled graph.
 
 ---
 
-## 5. Verification & Proof Standards
+## 5. Key TPU Design Choices, Implementation Status, and Reference Implementations
 
-Before requesting merge of the minimal upstream hygiene PR, `flide-torchtpu` is validated against three objective gates:
-
-1. **Automated Unit & Negative-Control Suite (CPU):** Verifies exact Gated DeltaNet parity against token-by-token float32 recurrence (including correlated-key stress inputs), multi-request cross-isolation in tiled fork attention, multi-position pointer readouts, FP8 gate preservation, and tensor-parallel sharding equivalence — paired with explicit negative controls that fail if state clobbering, cross-request leakage, or padding contamination occur.
-2. **Live Probability & Calibration Parity (Cloud TPU):** Verified end-to-end on both `OmniJev/OneJev1.6-4B` and `jaredpalmer/kev-27b` against bundled-vs-isolated exactness gates (`max TVD < 0.02`, `mean TVD < 0.005`, zero top-1 flips) and standardized `S1MB` calibration accuracy/Brier score relative to an NVIDIA B200 Flide control.
-3. **Vendor-Neutral Systems Benchmarks (`DecisionX`):** Measured Pareto latency-throughput frontiers across short inline triage (1k/5Q), mid-context policy audits (4k/15Q), and long-context document audits (16k/15Q) in both offline throughput and open-loop online arrival modes.
-
----
-
-## 6. Phased Delivery Plan
-
-- **Phase 1 (Upstream Hygiene PR — ~40 LOC):** Land the four device-agnostic guards in `OmniJev/Flide` with unit tests confirming zero CUDA regression.
-- **Phase 2 (Companion Plugin v0.1 — `flide-torchtpu`):** Publish the standalone Apache-2.0 plugin supporting Qwen3.5 backbones, multi-request flat batching, BF16 + FP8, and TP/DP scaling, backed by live `DecisionX` Pareto charts.
-- **Phase 3 (Follow-Up v0.2+):** Extend `flide-torchtpu` to Gemma 4, Qwen2/Qwen3, and MoE backbones, persistent prefix session caching for multi-turn agent workloads, and multimodal vision tower compilation.
+| Design Choice | Status | Reference Implementation |
+| :--- | :--- | :--- |
+| **Coarse static flat-graph bucket ladder** (`512` to `20,480` tokens, covering 16k-context + 15-question bundles without eager fallback) | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/backbones/qwen35_graphs.py` |
+| **Dual-path two-pass Gated DeltaNet** (auto-dispatches to Pallas GDN v3 when installed; standalone JAX `lax.while_loop` + `solve_triangular` fallback with O(1) compile time) | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/kernels/gdn.py`; upstream Pallas GDN v3 in [vllm-project/vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu) |
+| **O(T)-memory tiled range-masked Fork Attention** (`jax.lax.scan` online softmax over K-tiles) | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/kernels/fork_attention.py` |
+| **Row-wise FP8 (`float8_e4m3fn`) matmul** (per-output-row weight scales + dynamic per-token activation scaling; GDN gates `in_proj_a`/`in_proj_b` kept in BF16) | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/kernels/fp8.py`; upstream TPU quantized matmul in [vllm-project/vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu) |
+| **CPU-staged safetensors loader + `tpu_dist` TP (`TP=2/4`) and multi-replica DP (`DP=8`)** | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/loader.py`, `device.py`, `cli.py` |
+| **Custom Pallas Splash / RPA fork-attention kernel** (block-sparse VMEM skip for long multi-request batches) | **Roadmap** | Reference patterns in [jax-ml/jax](https://github.com/jax-ml/jax) (`splash_attention`) and [vllm-project/vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu) (`batched_rpa`) |
+| **Additional backbones (`gemma4`, `qwen2`, `qwen3`, `qwen3_5_moe`)** | **Roadmap** | CUDA backbone contracts in [OmniJev/Flide](https://github.com/OmniJev/Flide) (`flide/backbones/`) |
+| **Session-cache prefix continuation & multimodal vision compilation** | **Roadmap** | Session graph contract in [OmniJev/Flide](https://github.com/OmniJev/Flide) (`flide/runtime/session.py`) |
 
 ---
 
-## 7. Open Questions for `OmniJev/Flide` Maintainers
+## 6. Verification and Benchmarking
 
-1. **Entry-Point Naming for Distributed TP:** Would maintainers prefer a dedicated `flide.backends` entry-point group (covering device binding, synchronization, and TP launch together) or keeping the existing `flide.backbones` entry point plus a lightweight `flide.tp` hook?
-2. **Default `--device` Resolution:** Should `flide serve` keep `--device cuda:0` as the explicit default, or support `--device auto` when an out-of-tree accelerator plugin is installed and no CUDA GPU is present?
-3. **CI Scope:** Is a CPU unit test covering non-CUDA dispatch paths (with live TPU validation maintained in `flide-torchtpu`'s CI) the right boundary for `OmniJev/Flide` GitHub Actions?
+`flide-torchtpu` is validated against three reproducible checks:
+
+1. **Automated Unit and Negative-Control Tests:** CPU tests in `flide-torchtpu/tests/` verify chunked GDN parity against token-by-token float32 recurrence (including correlated-key stress inputs), tiled fork-attention parity against dense float32 attention, multi-position pointer readouts, FP8 gate preservation, and `TP=2` sharding equivalence — paired with explicit negative controls confirming tests fail under in-place GDN state clobbering, cross-request attention leakage, or padding contamination.
+2. **Probability Integrity and Calibration Parity:** End-to-end verification via [DecisionX](https://github.com/jawadaminGOOG/DecisionX) (`decisionx verify`) checks bundled-vs-isolated Total Variation Distance (`max TVD < 0.02`, `mean TVD < 0.005`, zero top-1 flips) and `S1MB` calibration accuracy/Brier score against an NVIDIA B200 Flide baseline.
+3. **Cross-Accelerator Pareto Benchmarks:** Standardized closed-loop and open-loop latency-throughput frontiers across short inline triage (`W1`), mid-context audits (`W2`), and 16k document audits (`W3`) are published in [DecisionX](https://github.com/jawadaminGOOG/DecisionX).
+
+---
+
+## 7. Tentative Roadmap
+
+Items beyond `flide-torchtpu` v0.1 are exploratory candidates rather than committed deliverables:
+
+- **Kernel optimization:** Explore a block-sparse Pallas Splash Attention / Batched RPA kernel for full-attention layers to accelerate 16k+ multi-request batches.
+- **Backbone expansion:** Add TorchTPU implementations for `gemma4`, `qwen2`, `qwen3`, and `qwen3_5_moe` using the same `flide.backbones` plugin contract.
+- **Agent sessions and multimodal inputs:** Add prefix session-state save/restore graphs for multi-turn agent evaluation and compiled vision-tower support.
+
+---
+
+## 8. Design Decisions Made in v0.1 and Areas for Community Contribution
+
+The following architectural decisions are established in `flide-torchtpu` v0.1, leaving clear extension points for community contributors without requiring rewrites of the v0.1 foundation:
+
+1. **Out-of-tree package boundary (`flide.backbones` + `flide.tp`):** Keeping TPU, JAX, and Pallas dependencies outside `OmniJev/Flide` avoids packaging friction for CUDA users. Contributors building other accelerator plugins (AMD ROCm, Intel XPU, AWS Neuron, Apple MLX) can reuse the exact same four runtime guards and `flide.tp` entry-point pattern.
+2. **Flat-graph continuous batching as the unified TPU execution path:** Routing both single requests and batched rounds through `TpuRequestGraphs.run_flat` keeps the compiled shape surface bounded (7 static buckets). Contributors can tune bucket ladders via `FLIDE_TPU_FLAT_LADDER` or contribute workload-specific Pallas kernels without changing the staging contract.
+3. **Dual-path kernel dispatch:** Auto-selecting `vllm-torchtpu` Pallas kernels when present while preserving a standalone JAX fallback allows `flide-torchtpu` to run in minimal `torch_tpu` environments as well as full TPU serving containers. Community contributions for additional Pallas or quantized kernels (`int8`, blockwise FP8) slot directly into `flide_torchtpu/kernels/`.
+4. **Decoupled CI responsibility:** `OmniJev/Flide` only needs lightweight CPU tests covering the non-CUDA guard paths, while TPU hardware verification and [DecisionX](https://github.com/jawadaminGOOG/DecisionX) regression benchmarks remain owned by `flide-torchtpu`.
