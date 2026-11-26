@@ -239,7 +239,8 @@ class TpuRequestGraphs:
             log.info("compiled TPU flat graph T=%d in %.1fs", T, time.perf_counter() - t0)
             return True
         except Exception as exc:
-            log.warning("TPU flat graph T=%d failed (%s: %s)", T, type(exc).__name__, str(exc)[:300])
+            import traceback
+            log.warning("TPU flat graph T=%d failed (%s: %s)\n%s", T, type(exc).__name__, str(exc)[:300], traceback.format_exc())
             self.failed.add(shape)
             return False
 

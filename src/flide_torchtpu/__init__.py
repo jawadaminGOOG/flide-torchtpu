@@ -44,7 +44,8 @@ def has_vllm_torchtpu_gdn() -> bool:
         if fn is None:
             return False
         params = set(inspect.signature(fn).parameters)
-        return {"conv_state", "recurrent_state", "query_start_loc", "state_indices", "distribution"} <= params
+        has_state_arg = ("states" in params) or ({"conv_state", "recurrent_state"} <= params)
+        return has_state_arg and ({"query_start_loc", "state_indices", "distribution"} <= params)
     except Exception:
         return False
 

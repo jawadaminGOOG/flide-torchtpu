@@ -256,7 +256,29 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
         from torch_tpu._internal import pallas
 
         if use_pallas_v3:
+            import inspect
             from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
+
+            sig_params = set(inspect.signature(gdn_v3_wrapper.fused_conv1d_gdn).parameters)
+            use_states_tuple = "states" in sig_params
+            extra_kw = {"prefill_only": True} if "prefill_only" in sig_params else {}
+
+            def _call_gdn_v3(qkv, b, a, c_st, r_st, conv_w, a_log, dt_bias, cu, st_idx, dist, slens):
+                if use_states_tuple:
+                    return gdn_v3_wrapper.fused_conv1d_gdn(
+                        qkv=qkv, b=b, a=a, states=(c_st, r_st),
+                        conv_weight=conv_w, conv_bias=None, a_log=a_log, dt_bias=dt_bias,
+                        query_start_loc=cu, state_indices=st_idx, distribution=dist, seq_lens=slens,
+                        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=kernel_size,
+                        zero_initialize_out=True, **extra_kw,
+                    )
+                return gdn_v3_wrapper.fused_conv1d_gdn(
+                    qkv=qkv, b=b, a=a, conv_state=c_st, recurrent_state=r_st,
+                    conv_weight=conv_w, conv_bias=None, a_log=a_log, dt_bias=dt_bias,
+                    query_start_loc=cu, state_indices=st_idx, distribution=dist, seq_lens=slens,
+                    n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=kernel_size,
+                    zero_initialize_out=True,
+                )
 
             def _jax_gdn_two_pass(
                 qkv, b, a, conv_weight, a_log, dt_bias,
@@ -266,61 +288,33 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
                 T, conv_dim = qkv.shape
                 p_max = prefix_lens.shape[0]
                 b_max = branch_lens.shape[0]
-                zero_conv = jnp.zeros((p_max, kernel_size - 1, conv_dim), dtype=jnp.float32)
-                zero_rec = jnp.zeros((p_max, n_v, d_k, d_v), dtype=jnp.float32)
+                # Slot 0 is the null block per vllm-torchtpu GDN v3 convention; valid slots are 1..p_max / 1..b_max
+                zero_conv = jnp.zeros((p_max + 1, kernel_size - 1, conv_dim), dtype=jnp.float32)
+                zero_rec = jnp.zeros((p_max + 1, n_v, d_k, d_v), dtype=jnp.float32)
 
-                # Pass 1: Prefixes (all prefill PER_SEQ mode, seq_lens == query_lens -> zero init)
+                # Pass 1: Prefixes (all prefill PER_SEQ mode, seq_lens == query_lens -> fresh zero init)
                 pre_dist = jnp.array([0, 0, n_prefixes[0]], dtype=jnp.int32)
-                pre_state_idx = jnp.arange(p_max, dtype=jnp.int32)
-                (pre_conv, pre_rec), out_pre = gdn_v3_wrapper.fused_conv1d_gdn(
-                    qkv=qkv,
-                    b=b,
-                    a=a,
-                    conv_state=zero_conv,
-                    recurrent_state=zero_rec,
-                    conv_weight=conv_weight,
-                    conv_bias=None,
-                    a_log=a_log,
-                    dt_bias=dt_bias,
-                    query_start_loc=prefix_cu,
-                    state_indices=pre_state_idx,
-                    distribution=pre_dist,
-                    seq_lens=prefix_lens,
-                    n_kq=n_kq,
-                    n_v=n_v,
-                    d_k=d_k,
-                    d_v=d_v,
-                    kernel_size=kernel_size,
-                    zero_initialize_out=True,
+                pre_state_idx = jnp.arange(1, p_max + 1, dtype=jnp.int32)
+                (pre_conv, pre_rec), out_pre = _call_gdn_v3(
+                    qkv, b, a, zero_conv, zero_rec, conv_weight, a_log, dt_bias,
+                    prefix_cu, pre_state_idx, pre_dist, prefix_lens,
                 )
 
-                # Fork gather into distinct branch slots so sibling branches never clobber shared prefix state!
-                br_conv_init = pre_conv[branch_h0]
-                br_rec_init = pre_rec[branch_h0]
+                # Fork gather into distinct branch slots 1..b_max (slot 0 = null block) so sibling branches never clobber!
+                parent_slots = branch_h0 + 1
+                br_conv_init = jnp.concatenate(
+                    [jnp.zeros((1, kernel_size - 1, conv_dim), dtype=pre_conv.dtype), pre_conv[parent_slots]], axis=0
+                )
+                br_rec_init = jnp.concatenate(
+                    [jnp.zeros((1, n_v, d_k, d_v), dtype=pre_rec.dtype), pre_rec[parent_slots]], axis=0
+                )
                 br_dist = jnp.array([0, 0, n_branches[0]], dtype=jnp.int32)
-                br_state_idx = jnp.arange(b_max, dtype=jnp.int32)
-                # seq_lens > query_lens forces has_initial_state = True in GDN v3 metadata
+                br_state_idx = jnp.arange(1, b_max + 1, dtype=jnp.int32)
+                # seq_lens > query_lens forces has_initial_state = True
                 br_seq_lens = branch_lens + 1
-                _, out_br = gdn_v3_wrapper.fused_conv1d_gdn(
-                    qkv=qkv,
-                    b=b,
-                    a=a,
-                    conv_state=br_conv_init,
-                    recurrent_state=br_rec_init,
-                    conv_weight=conv_weight,
-                    conv_bias=None,
-                    a_log=a_log,
-                    dt_bias=dt_bias,
-                    query_start_loc=branch_cu,
-                    state_indices=br_state_idx,
-                    distribution=br_dist,
-                    seq_lens=br_seq_lens,
-                    n_kq=n_kq,
-                    n_v=n_v,
-                    d_k=d_k,
-                    d_v=d_v,
-                    kernel_size=kernel_size,
-                    zero_initialize_out=True,
+                _, out_br = _call_gdn_v3(
+                    qkv, b, a, br_conv_init, br_rec_init, conv_weight, a_log, dt_bias,
+                    branch_cu, br_state_idx, br_dist, br_seq_lens,
                 )
 
                 prefix_end = prefix_cu[n_prefixes[0]]
@@ -330,18 +324,18 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
 
             op_name = f"flide_tpu::gdn_v3_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}"
         else:
-            # Standalone zero-dep JAX lax.scan chunked GDN with solve_triangular (O(1) XLA compile!)
+            # Standalone zero-dep JAX lax.while_loop chunked GDN with solve_triangular (O(1) XLA compile!)
             CHUNK = 64
             key_dim = n_kq * d_k
             repeat_factor = n_v // n_kq
             scale = float(d_k ** -0.5)
-            idx_c = jnp.arange(CHUNK)
-            strict_lower = idx_c[:, None] > idx_c[None, :]
-            lower_incl = idx_c[:, None] >= idx_c[None, :]
-            eye_c = jnp.eye(CHUNK, dtype=jnp.float32)
 
             def _run_seq_while(qkv_p, b_p, a_p, w_c, neg_exp_a, dt_b, start, seq_len, init_conv, init_rec, out_buf):
                 conv_dim = qkv_p.shape[1]
+                idx_c = jnp.arange(CHUNK)
+                strict_lower = idx_c[:, None] > idx_c[None, :]
+                lower_incl = idx_c[:, None] >= idx_c[None, :]
+                eye_c = jnp.eye(CHUNK, dtype=jnp.float32)
 
                 def cond_fn(carry):
                     off, _, _, _ = carry
