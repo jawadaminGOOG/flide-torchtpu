@@ -4,7 +4,11 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from flide_torchtpu.kernels.fork_attention import fork_attention
+from flide_torchtpu.kernels.fork_attention import (
+    _fork_attention_cpu_tiled,
+    build_block_sparse_plan_np,
+    fork_attention,
+)
 
 
 def _dense_range_attention_ref(q, k, v, ranges, scaling):
@@ -109,3 +113,67 @@ def test_cross_request_isolation_and_negative_control_leak():
     out_leak_b = fork_attention(q, k2, v2, leaky_ranges, scaling, k_block=32)
     leak_diff = (out_leak_a[s1: s1 + b1] - out_leak_b[s1: s1 + b1]).abs().max().item()
     assert leak_diff > 1e-2, f"Negative control failed: leak diff was only {leak_diff}"
+
+
+def test_block_sparse_plan_parity_and_sparsity():
+    """Verify Pallas block-sparse plan (0=skip, 1=partial, 2=full) matches dense ref and skips empty tiles."""
+    torch.manual_seed(77)
+    T, Hq, Hkv, D = 512, 8, 2, 32
+    scaling = D ** -0.5
+    q = torch.randn(T, Hq, D)
+    k = torch.randn(T, Hkv, D)
+    v = torch.randn(T, Hkv, D)
+
+    for block_attn in (False, True):
+        ranges = _build_two_req_ranges(140, 150, 80, 90, T, block_attn=block_attn)
+        ref = _dense_range_attention_ref(q, k, v, ranges, scaling)
+        got = _fork_attention_cpu_tiled(
+            q, k, v, ranges, scaling, k_block=64, use_block_sparse_plan=True, block_q=64
+        )
+        assert (got - ref).abs().max().item() < 1e-5, f"block-sparse parity mismatch block_attn={block_attn}"
+
+        blk_mask, k_idx = build_block_sparse_plan_np(ranges.numpy(), block_q=64, block_k=64)
+        # Must skip cross-request / padding blocks (blk_mask == 0)
+        skip_frac = float(np.mean(blk_mask == 0))
+        assert skip_frac >= 0.35, f"Expected >=35% block skip on 2-request batch, got {skip_frac:.2%}"
+        # Must classify interior prefix blocks seen by branches as full unmasked (blk_mask == 2)
+        assert np.any(blk_mask == 2), "Expected full-unmasked blocks (blk_mask == 2) for branch->prefix spans"
+        # Carry-forward k_idx must equal kb on every active tile
+        active = blk_mask > 0
+        expected_k = np.broadcast_to(np.arange(blk_mask.shape[1])[None, :], blk_mask.shape)
+        assert np.array_equal(k_idx[active], expected_k[active])
+
+
+def test_block_sparse_plan_high_sparsity_w2_multi_request():
+    """Verify a 4-request W2-like stream skips >70% of K-blocks and preserves >90% full-block prefix hits."""
+    # 4 independent requests: each 1024-token prefix + 4 branches of 128 tokens = 1536 tokens/req -> 6144 tokens in T=8192
+    T = 8192
+    ranges = np.zeros((4, T), dtype=np.int32)
+    starts = []
+    at = 0
+    for _ in range(4):
+        ar = np.arange(1024, dtype=np.int32)
+        ranges[0, at: at + 1024] = at
+        ranges[1, at: at + 1024] = at + ar + 1
+        starts.append(at)
+        at += 1024
+    for j in range(4):
+        p0 = starts[j]
+        for _ in range(4):
+            ab = np.arange(128, dtype=np.int32)
+            ranges[0, at: at + 128] = p0
+            ranges[1, at: at + 128] = p0 + 1024
+            ranges[2, at: at + 128] = at
+            ranges[3, at: at + 128] = at + ab + 1
+            at += 128
+    # Padding attends to itself
+    ap = np.arange(at, T, dtype=np.int32)
+    ranges[2, at:T] = ap
+    ranges[3, at:T] = ap + 1
+
+    blk_mask, _ = build_block_sparse_plan_np(ranges, block_q=128, block_k=128)
+    skip_frac = float(np.mean(blk_mask == 0))
+    assert skip_frac > 0.75, f"Expected >75% skipped K-blocks on 4-req W2 batch, got {skip_frac:.2%}"
+    # Branch blocks [4096..6144) attend to their own 1024-token prefix (8 full blocks each -> 16 * 8 = 128 full blocks)
+    branch_full = int(np.sum(blk_mask[32:48] == 2))
+    assert branch_full == 128, f"Expected all 128 branch->prefix blocks marked full (2), got {branch_full}"

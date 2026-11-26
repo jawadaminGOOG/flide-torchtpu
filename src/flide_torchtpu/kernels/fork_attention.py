@@ -1,25 +1,96 @@
-"""O(T)-memory tiled range-masked Fork Attention for TorchTPU.
+"""Block-sparse Pallas + O(T) tiled range-masked Fork Attention for TorchTPU.
 
 Semantics match `flide/kernels/attention.py` exactly:
   Every query token `q_idx in [0, T)` carries `ranges[:, q_idx] = (lo1, hi1, lo2, hi2)`
   defining two visible key spans: `[lo1, hi1)` (shared prefix) and `[lo2, hi2)` (query's own branch).
   A key `k_idx` is visible iff `(lo1 <= k_idx < hi1) or (lo2 <= k_idx < hi2)`.
 
-On TPU, executes via `jax.lax.scan` over K-blocks (`K_BLOCK=256`) inside
-`torch_tpu._internal.pallas.jax_op` (registered eagerly outside `torch.compile` via
-`functools.partial`, matching `vllm-torchtpu`'s exact custom-op convention).
+On TPU, dispatches via `torch_tpu._internal.pallas.jax_op` (registered eagerly outside
+`torch.compile` via `functools.partial`):
+  1. `pallas` (default): Custom TPU Mosaic `pl.pallas_call` kernel using
+     `pltpu.PrefetchScalarGridSpec` with runtime-dynamic block-sparse SMEM metadata:
+       - `blk_mask == 0` (cross-request, sibling-branch, padding tiles): HBM->VMEM DMA elided
+         via static `k_idx` carry-forward AND all MXU/VPU compute skipped via `@pl.when`.
+       - `blk_mask == 2` (full unmasked tiles, e.g. branch attending to full shared prefix):
+         pure MXU online-softmax update with zero elementwise mask overhead.
+       - `blk_mask == 1` (boundary / causal diagonal tiles): exact dual-span VMEM mask.
+  2. `scan` (`FLIDE_TPU_FORK_ATTN=scan` or fallback): O(T)-memory `jax.lax.scan` over K-blocks.
 """
 import functools
+import logging
+import os
 import threading
 from typing import Callable
 
+import numpy as np
 import torch
 
 from ..device import is_tpu_device
 
+log = logging.getLogger("flide_torchtpu.fork_attention")
+
 _ATTN_OPS: dict = {}
 _ATTN_LOCK = threading.Lock()
 _NEG_INF = -1.0e30
+_PALLAS_BLOCK_Q = 128
+_PALLAS_BLOCK_K = 128
+
+
+def build_block_sparse_plan_np(
+    ranges: np.ndarray,
+    block_q: int = _PALLAS_BLOCK_Q,
+    block_k: int = _PALLAS_BLOCK_K,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact block-sparse metadata `(blk_mask, k_idx)` of shape `[NQ, NK]` (int32).
+
+    `blk_mask[qb, kb]`:
+      - `0`: empty (zero visible keys for every query in `qb` -> skip DMA & compute)
+      - `1`: partial (requires exact dual-span elementwise mask)
+      - `2`: full (every query in `qb` sees every key in `kb` -> skip elementwise mask)
+
+    `k_idx[qb, kb]`: equals `kb` when `blk_mask[qb, kb] != 0`, and repeats the nearest
+    active `kb` across empty runs so Mosaic's pipelined DMA elides redundant HBM loads.
+    """
+    T = int(ranges.shape[1])
+    pad_q = (block_q - (T % block_q)) % block_q
+    pad_k = (block_k - (T % block_k)) % block_k
+    Tp_q = T + pad_q
+    Tp_k = T + pad_k
+    nq = Tp_q // block_q
+    nk = Tp_k // block_k
+
+    r_pad = np.zeros((4, Tp_q), dtype=np.int32)
+    r_pad[:, :T] = ranges.astype(np.int32)
+    r_blk = r_pad.reshape(4, nq, block_q)
+    lo1, hi1, lo2, hi2 = r_blk[0], r_blk[1], r_blk[2], r_blk[3]
+
+    k0 = (np.arange(nk, dtype=np.int32) * block_k)[None, None, :]
+    k1 = k0 + block_k
+
+    has_any = (
+        ((hi1[:, :, None] > lo1[:, :, None]) & (lo1[:, :, None] < k1) & (hi1[:, :, None] > k0))
+        | ((hi2[:, :, None] > lo2[:, :, None]) & (lo2[:, :, None] < k1) & (hi2[:, :, None] > k0))
+    )
+    has_all = (k1 <= T) & (
+        ((lo1[:, :, None] <= k0) & (hi1[:, :, None] >= k1))
+        | ((lo2[:, :, None] <= k0) & (hi2[:, :, None] >= k1))
+    )
+
+    any_vis = np.any(has_any, axis=1)
+    all_vis = np.all(has_all, axis=1)
+    blk_mask = np.where(all_vis, 2, np.where(any_vis, 1, 0)).astype(np.int32)
+
+    k_idx = np.zeros((nq, nk), dtype=np.int32)
+    for qb in range(nq):
+        active = np.flatnonzero(blk_mask[qb] > 0)
+        if active.size == 0:
+            continue
+        cur = int(active[0])
+        for kb in range(nk):
+            if blk_mask[qb, kb] > 0:
+                cur = kb
+            k_idx[qb, kb] = cur
+    return blk_mask, k_idx
 
 
 def _fork_attention_cpu_tiled(
@@ -29,6 +100,9 @@ def _fork_attention_cpu_tiled(
     ranges: torch.Tensor,
     scaling: float,
     k_block: int = 256,
+    *,
+    use_block_sparse_plan: bool = False,
+    block_q: int = _PALLAS_BLOCK_Q,
 ) -> torch.Tensor:
     """Memory-efficient tiled range-masked online-softmax attention (CPU/PyTorch reference)."""
     T, Hq, D = q.shape
@@ -42,6 +116,40 @@ def _fork_attention_cpu_tiled(
     hi1 = ranges[1].long()[:, None]
     lo2 = ranges[2].long()[:, None]
     hi2 = ranges[3].long()[:, None]
+
+    if use_block_sparse_plan:
+        blk_mask, _ = build_block_sparse_plan_np(ranges.cpu().numpy(), block_q=block_q, block_k=k_block)
+        out = torch.zeros((T, Hq, D), dtype=torch.float32, device=q.device)
+        nq, nk = blk_mask.shape
+        for qb in range(nq):
+            q0 = qb * block_q
+            q1 = min(q0 + block_q, T)
+            if q0 >= T:
+                break
+            m_i = torch.full((q1 - q0, Hq), _NEG_INF, dtype=torch.float32, device=q.device)
+            l_i = torch.zeros((q1 - q0, Hq), dtype=torch.float32, device=q.device)
+            acc = torch.zeros((q1 - q0, Hq, D), dtype=torch.float32, device=q.device)
+            q_sub = qf[q0:q1]
+            for kb_idx in range(nk):
+                m_type = int(blk_mask[qb, kb_idx])
+                if m_type == 0:
+                    continue
+                k0 = kb_idx * k_block
+                k1 = min(k0 + k_block, T)
+                scores = torch.einsum("thd,khd->thk", q_sub, kf[k0:k1])
+                if m_type == 1:
+                    kb = torch.arange(k0, k1, device=q.device)[None, :]
+                    vis = ((kb >= lo1[q0:q1]) & (kb < hi1[q0:q1])) | ((kb >= lo2[q0:q1]) & (kb < hi2[q0:q1]))
+                    scores = scores.masked_fill(~vis.unsqueeze(1), _NEG_INF)
+                block_max = scores.max(dim=-1).values
+                m_new = torch.maximum(m_i, block_max)
+                alpha = torch.where(m_new > (_NEG_INF * 0.5), torch.exp(m_i - m_new), torch.zeros_like(m_i))
+                p = torch.where(scores > (_NEG_INF * 0.5), torch.exp(scores - m_new.unsqueeze(-1)), torch.zeros_like(scores))
+                l_i = l_i * alpha + p.sum(dim=-1)
+                acc = acc * alpha.unsqueeze(-1) + torch.einsum("thk,khd->thd", p, vf[k0:k1])
+                m_i = m_new
+            out[q0:q1] = acc / torch.where(l_i > 0, l_i, torch.ones_like(l_i)).unsqueeze(-1)
+        return out.to(q.dtype)
 
     m_i = torch.full((T, Hq), _NEG_INF, dtype=torch.float32, device=q.device)
     l_i = torch.zeros((T, Hq), dtype=torch.float32, device=q.device)
@@ -65,7 +173,7 @@ def _fork_attention_cpu_tiled(
     return out.to(q.dtype)
 
 
-def _make_tpu_fork_attn_op(hq: int, hkv: int, head_dim: int, scaling: float, k_block: int) -> Callable:
+def _make_tpu_scan_fork_attn_op(hq: int, hkv: int, head_dim: int, scaling: float, k_block: int) -> Callable:
     import jax
     import jax.numpy as jnp
     from jax import lax
@@ -140,7 +248,7 @@ def _make_tpu_fork_attn_op(hq: int, hkv: int, head_dim: int, scaling: float, k_b
         _scaling=float(scaling),
         _k_block=k_block,
     )
-    op = pallas.jax_op(f"pallas::flide_fork_attn_{hq}_{hkv}_{head_dim}_{k_block}", wrapped)
+    op = pallas.jax_op(f"pallas::flide_fork_attn_scan_{hq}_{hkv}_{head_dim}_{k_block}", wrapped)
 
     def _fake(q, k, v, ranges):
         del k, v, ranges
@@ -150,14 +258,258 @@ def _make_tpu_fork_attn_op(hq: int, hkv: int, head_dim: int, scaling: float, k_b
     return op
 
 
-def get_tpu_fork_attn_op(hq: int, hkv: int, head_dim: int, scaling: float, k_block: int = 256) -> Callable:
-    key = (hq, hkv, head_dim, round(float(scaling), 8), k_block)
+def _make_tpu_pallas_fork_attn_op(
+    hq: int,
+    hkv: int,
+    head_dim: int,
+    scaling: float,
+    block_q: int = _PALLAS_BLOCK_Q,
+    block_k: int = _PALLAS_BLOCK_K,
+) -> Callable:
+    """Custom TPU Mosaic Pallas block-sparse VMEM-skip Fork Attention kernel."""
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from torch_tpu._internal import pallas as tpallas
+
+    groups = hq // hkv
+    dp = ((head_dim + 127) // 128) * 128
+
+    def _pallas_fork_attn_core(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        ranges: jax.Array,
+        *,
+        _hq: int,
+        _hkv: int,
+        _groups: int,
+        _head_dim: int,
+        _dp: int,
+        _scaling: float,
+        _bq: int,
+        _bk: int,
+    ) -> jax.Array:
+        T = q.shape[0]
+        pad_t = (_bq - (T % _bq)) % _bq
+        Tp = T + pad_t
+        pad_d = _dp - _head_dim
+        nq = Tp // _bq
+        nk = Tp // _bk
+
+        q_p = jnp.pad(q, ((0, pad_t), (0, 0), (0, pad_d))) if (pad_t or pad_d) else q
+        k_p = jnp.pad(k, ((0, pad_t), (0, 0), (0, pad_d))) if (pad_t or pad_d) else k
+        v_p = jnp.pad(v, ((0, pad_t), (0, 0), (0, pad_d))) if (pad_t or pad_d) else v
+
+        q_h = jnp.transpose(q_p, (1, 0, 2))  # [Hq, Tp, Dp]
+        k_h = jnp.transpose(k_p, (1, 0, 2))  # [Hkv, Tp, Dp]
+        v_h = jnp.transpose(v_p, (1, 0, 2))  # [Hkv, Tp, Dp]
+
+        ranges_p = jnp.pad(ranges.astype(jnp.int32), ((0, 0), (0, pad_t))) if pad_t else ranges.astype(jnp.int32)
+
+        # Build exact block-sparse SMEM plan [NQ, NK]: 0=skip, 1=partial, 2=full unmasked
+        r_blk = ranges_p.reshape(4, nq, _bq)
+        lo1_b = r_blk[0][:, :, None]
+        hi1_b = r_blk[1][:, :, None]
+        lo2_b = r_blk[2][:, :, None]
+        hi2_b = r_blk[3][:, :, None]
+
+        k0 = (jnp.arange(nk, dtype=jnp.int32) * _bk)[None, None, :]
+        k1 = k0 + _bk
+        has_any = ((hi1_b > lo1_b) & (lo1_b < k1) & (hi1_b > k0)) | ((hi2_b > lo2_b) & (lo2_b < k1) & (hi2_b > k0))
+        has_all = (k1 <= T) & (((lo1_b <= k0) & (hi1_b >= k1)) | ((lo2_b <= k0) & (hi2_b >= k1)))
+        blk_mask = jnp.where(jnp.all(has_all, axis=1), 2, jnp.where(jnp.any(has_any, axis=1), 1, 0)).astype(jnp.int32)
+
+        # Static-index carry-forward table so Mosaic elides HBM->VMEM DMA on skipped K/V tiles
+        k_ar = jnp.broadcast_to(jnp.arange(nk, dtype=jnp.int32)[None, :], (nq, nk))
+        first_active = jnp.argmax(blk_mask > 0, axis=-1, keepdims=True).astype(jnp.int32)
+        prev_active = lax.associative_scan(jnp.maximum, jnp.where(blk_mask > 0, k_ar, -1), axis=-1)
+        k_idx = jnp.where(prev_active >= 0, prev_active, first_active).astype(jnp.int32)
+
+        # Broadcast per-query spans to native TPU (Tp, 128) VMEM layout (DMA'd once per Q-block)
+        lo1_2d = jnp.broadcast_to(ranges_p[0][:, None], (Tp, _bk))
+        hi1_2d = jnp.broadcast_to(ranges_p[1][:, None], (Tp, _bk))
+        lo2_2d = jnp.broadcast_to(ranges_p[2][:, None], (Tp, _bk))
+        hi2_2d = jnp.broadcast_to(ranges_p[3][:, None], (Tp, _bk))
+
+        def _kernel(
+            blk_mask_ref,
+            k_idx_ref,
+            q_ref,
+            k_ref,
+            v_ref,
+            lo1_ref,
+            hi1_ref,
+            lo2_ref,
+            hi2_ref,
+            o_ref,
+            m_scratch,
+            l_scratch,
+            o_scratch,
+        ):
+            del k_idx_ref
+            q_blk = pl.program_id(1)
+            k_step = pl.program_id(2)
+
+            @pl.when(k_step == 0)
+            def _init():
+                m_scratch[...] = jnp.full((_bq, 128), _NEG_INF, dtype=jnp.float32)
+                l_scratch[...] = jnp.zeros((_bq, 128), dtype=jnp.float32)
+                o_scratch[...] = jnp.zeros((_bq, _dp), dtype=jnp.float32)
+
+            m_type = blk_mask_ref[q_blk, k_step]
+
+            def _accumulate(scores):
+                v_tile = v_ref[...]
+                m_prev = m_scratch[...]
+                l_prev = l_scratch[...]
+                o_prev = o_scratch[...]
+
+                blk_max = jnp.broadcast_to(jnp.max(scores, axis=1, keepdims=True), (_bq, 128))
+                m_new = jnp.maximum(m_prev, blk_max)
+                valid_m = m_new > (_NEG_INF * 0.5)
+                alpha = jnp.where(valid_m, jnp.exp(m_prev - m_new), 0.0)
+                p = jnp.where(scores > (_NEG_INF * 0.5), jnp.exp(scores - m_new), 0.0)
+                l_new = l_prev * alpha + jnp.broadcast_to(jnp.sum(p, axis=1, keepdims=True), (_bq, 128))
+
+                alpha_d = alpha if _dp == 128 else jnp.concatenate([alpha] * (_dp // 128), axis=1)
+                pv = lax.dot_general(
+                    p.astype(v_tile.dtype),
+                    v_tile,
+                    dimension_numbers=(((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                o_scratch[...] = o_prev * alpha_d + pv
+                m_scratch[...] = m_new
+                l_scratch[...] = l_new
+
+            @pl.when(m_type == 2)
+            def _full_block():
+                scores = (
+                    lax.dot_general(
+                        q_ref[...],
+                        k_ref[...],
+                        dimension_numbers=(((1,), (1,)), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    )
+                    * _scaling
+                )
+                _accumulate(scores)
+
+            @pl.when(m_type == 1)
+            def _partial_block():
+                scores = (
+                    lax.dot_general(
+                        q_ref[...],
+                        k_ref[...],
+                        dimension_numbers=(((1,), (1,)), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    )
+                    * _scaling
+                )
+                kb = k_step * _bk + lax.broadcasted_iota(jnp.int32, (_bq, _bk), 1)
+                vis = ((kb >= lo1_ref[...]) & (kb < hi1_ref[...])) | ((kb >= lo2_ref[...]) & (kb < hi2_ref[...]))
+                scores = jnp.where(vis, scores, _NEG_INF)
+                _accumulate(scores)
+
+            @pl.when(k_step == nk - 1)
+            def _finalize():
+                l_fin = l_scratch[...]
+                l_safe = jnp.where(l_fin > 0.0, l_fin, 1.0)
+                l_d = l_safe if _dp == 128 else jnp.concatenate([l_safe] * (_dp // 128), axis=1)
+                o_ref[...] = (o_scratch[...] / l_d).astype(o_ref.dtype)
+
+        def _q_map(h, qb, kb, bm, ki):
+            del kb, bm, ki
+            return (h, qb, 0)
+
+        def _kv_map(h, qb, kb, bm, ki):
+            del bm
+            kv_h = h if _groups == 1 else (h // _groups)
+            return (kv_h, ki[qb, kb], 0)
+
+        def _r_map(h, qb, kb, bm, ki):
+            del h, kb, bm, ki
+            return (qb, 0)
+
+        out_h = pl.pallas_call(
+            _kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                grid=(_hq, nq, nk),
+                in_specs=[
+                    pl.BlockSpec((None, _bq, _dp), _q_map),
+                    pl.BlockSpec((None, _bk, _dp), _kv_map),
+                    pl.BlockSpec((None, _bk, _dp), _kv_map),
+                    pl.BlockSpec((_bq, _bk), _r_map),
+                    pl.BlockSpec((_bq, _bk), _r_map),
+                    pl.BlockSpec((_bq, _bk), _r_map),
+                    pl.BlockSpec((_bq, _bk), _r_map),
+                ],
+                out_specs=pl.BlockSpec((None, _bq, _dp), _q_map),
+                scratch_shapes=[
+                    pltpu.VMEM((_bq, 128), jnp.float32),
+                    pltpu.VMEM((_bq, 128), jnp.float32),
+                    pltpu.VMEM((_bq, _dp), jnp.float32),
+                ],
+            ),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "parallel", "arbitrary"),
+            ),
+            out_shape=jax.ShapeDtypeStruct((_hq, Tp, _dp), q.dtype),
+            name=f"flide_pallas_fork_attn_{_hq}_{_hkv}_{_dp}",
+        )(blk_mask, k_idx, q_h, k_h, v_h, lo1_2d, hi1_2d, lo2_2d, hi2_2d)
+
+        out_t = jnp.transpose(out_h, (1, 0, 2))
+        return out_t[:T, :, :_head_dim]
+
+    wrapped = functools.partial(
+        _pallas_fork_attn_core,
+        _hq=hq,
+        _hkv=hkv,
+        _groups=groups,
+        _head_dim=head_dim,
+        _dp=dp,
+        _scaling=float(scaling),
+        _bq=block_q,
+        _bk=block_k,
+    )
+    op = tpallas.jax_op(f"pallas::flide_fork_attn_mosaic_{hq}_{hkv}_{head_dim}_{block_q}_{block_k}", wrapped)
+
+    def _fake(q, k, v, ranges):
+        del k, v, ranges
+        return torch.empty_like(q)
+
+    op.register_fake(_fake)
+    return op
+
+
+def get_tpu_fork_attn_op(
+    hq: int,
+    hkv: int,
+    head_dim: int,
+    scaling: float,
+    k_block: int = 256,
+    *,
+    backend: str | None = None,
+) -> Callable:
+    mode = (backend or os.environ.get("FLIDE_TPU_FORK_ATTN", "pallas")).strip().lower()
+    key = (mode, hq, hkv, head_dim, round(float(scaling), 8), k_block)
     if key in _ATTN_OPS:
         return _ATTN_OPS[key]
     with _ATTN_LOCK:
         if key in _ATTN_OPS:
             return _ATTN_OPS[key]
-        op = _make_tpu_fork_attn_op(hq, hkv, head_dim, scaling, k_block)
+        if mode != "scan":
+            try:
+                op = _make_tpu_pallas_fork_attn_op(hq, hkv, head_dim, scaling)
+                _ATTN_OPS[key] = op
+                return op
+            except Exception as exc:
+                log.warning("Pallas fork attention unavailable (%s); falling back to lax.scan", exc)
+        op = _make_tpu_scan_fork_attn_op(hq, hkv, head_dim, scaling, k_block)
         _ATTN_OPS[key] = op
         return op
 
