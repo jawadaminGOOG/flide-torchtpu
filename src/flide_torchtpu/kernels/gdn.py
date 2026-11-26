@@ -300,21 +300,31 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
                     prefix_cu, pre_state_idx, pre_dist, prefix_lens,
                 )
 
-                # Fork gather into distinct branch slots 1..b_max (slot 0 = null block) so sibling branches never clobber!
-                parent_slots = branch_h0 + 1
-                br_conv_init = jnp.concatenate(
-                    [jnp.zeros((1, kernel_size - 1, conv_dim), dtype=pre_conv.dtype), pre_conv[parent_slots]], axis=0
-                )
-                br_rec_init = jnp.concatenate(
-                    [jnp.zeros((1, n_v, d_k, d_v), dtype=pre_rec.dtype), pre_rec[parent_slots]], axis=0
-                )
-                br_dist = jnp.array([0, 0, n_branches[0]], dtype=jnp.int32)
-                br_state_idx = jnp.arange(1, b_max + 1, dtype=jnp.int32)
-                # seq_lens > query_lens forces has_initial_state = True
-                br_seq_lens = branch_lens + 1
-                _, out_br = _call_gdn_v3(
-                    qkv, b, a, br_conv_init, br_rec_init, conv_weight, a_log, dt_bias,
-                    branch_cu, br_state_idx, br_dist, br_seq_lens,
+                # Pass 2: Branches — guard with lax.cond so n_branches==0 (isolated Q=1 requests)
+                # never launches Pallas GDN v3 with 0 tiles!
+                def _run_branches(_):
+                    parent_slots = branch_h0 + 1
+                    br_conv_init = jnp.concatenate(
+                        [jnp.zeros((1, kernel_size - 1, conv_dim), dtype=pre_conv.dtype), pre_conv[parent_slots]], axis=0
+                    )
+                    br_rec_init = jnp.concatenate(
+                        [jnp.zeros((1, n_v, d_k, d_v), dtype=pre_rec.dtype), pre_rec[parent_slots]], axis=0
+                    )
+                    br_dist = jnp.array([0, 0, n_branches[0]], dtype=jnp.int32)
+                    br_state_idx = jnp.arange(1, b_max + 1, dtype=jnp.int32)
+                    # seq_lens > query_lens forces has_initial_state = True on active branch slots
+                    br_seq_lens = jnp.where(branch_lens > 0, branch_lens + 1, 0)
+                    _, ob = _call_gdn_v3(
+                        qkv, b, a, br_conv_init, br_rec_init, conv_weight, a_log, dt_bias,
+                        branch_cu, br_state_idx, br_dist, br_seq_lens,
+                    )
+                    return ob
+
+                out_br = lax.cond(
+                    n_branches[0] > 0,
+                    _run_branches,
+                    lambda _: jnp.zeros_like(out_pre),
+                    None,
                 )
 
                 prefix_end = prefix_cu[n_prefixes[0]]
