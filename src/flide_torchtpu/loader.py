@@ -202,16 +202,28 @@ def load_qwen35_weights(
 
     if hasattr(model, "tie_weights"):
         model.tie_weights()
+    # Ensure tied lm_head is never left on meta device after CPU-staged load
+    out_emb = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    in_emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    if out_emb is not None and in_emb is not None and getattr(out_emb, "weight", None) is not None and out_emb.weight.is_meta:
+        out_emb.weight = in_emb.weight
 
-    # Re-initialize non-persistent buffers (e.g. rotary inv_freq) on device
+    # Materialize meta buffers on CPU before _init_weights computes rotary inv_freq, then move to device
+    for mod in model.modules():
+        for bn, b in list(mod._buffers.items()):
+            if b is not None and b.is_meta:
+                mod._buffers[bn] = torch.empty(b.shape, device="cpu", dtype=b.dtype)
+
     init_fn = getattr(model, "_init_weights", None)
     if init_fn is not None:
         for mod in model.modules():
             if getattr(mod, "_non_persistent_buffers_set", None) and next(mod.parameters(recurse=False), None) is None:
                 init_fn(mod)
-                for bn, b in list(mod._buffers.items()):
-                    if b is not None and b.device != device:
-                        mod._buffers[bn] = b.to(device)
+
+    for mod in model.modules():
+        for bn, b in list(mod._buffers.items()):
+            if b is not None and b.device != device:
+                mod._buffers[bn] = b.to(device)
 
     # Update head counts on TP-sharded linear_attn modules
     if tp is not None and tp[1] > 1:
