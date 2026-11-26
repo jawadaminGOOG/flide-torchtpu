@@ -11,7 +11,7 @@ Out-of-tree **TorchTPU** backend plugin for [OmniJev/Flide](https://github.com/O
 - **Dual-Path Gated DeltaNet (`flide_torchtpu.kernels.gdn`):**
   - **Fast path:** Auto-dispatches to `vllm_torchtpu.kernels.gdn.v3.wrapper.fused_conv1d_gdn` (Pallas GDN v3) via `torch_tpu._internal.pallas.jax_op` when `vllm_torchtpu` is installed, using fork-safe 2-pass prefix -> branch state isolation.
   - **Standalone path:** Pure-JAX `jax.lax.scan` chunked GDN with exact `solve_triangular` (O(1) XLA compile time up to 20k+ tokens, zero hard dependency on `vllm_torchtpu`).
-- **O(T)-Memory Tiled Fork Attention (`flide_torchtpu.kernels.fork_attention`):** Range-masked (`lo1, hi1, lo2, hi2`) online-softmax attention via `jax.lax.scan` — zero `[T, T]` mask materialization at 16k+ contexts.
+- **Pallas Block-Sparse Fork Attention (`flide_torchtpu.kernels.fork_attention`):** Custom TPU Mosaic `pl.pallas_call` kernel (`256×512` GQA-shared tiles via `PrefetchScalarGridSpec`) with runtime-dynamic dual-span `(lo1, hi1, lo2, hi2)` SMEM block skipping (eliding HBM->VMEM DMA and compute on cross-request/padding tiles) plus a `jax.lax.scan` fallback (`FLIDE_TPU_FORK_ATTN=scan`). Measured **9.53×** faster than scan at `T=8192` (`1.00 ms` vs `9.55 ms`, `89.1%` block skip) and **4.42×** faster at `T=20480` (`11.23 ms` vs `49.63 ms`) on Cloud TPU v7x.
 - **Row-Wise FP8 (`flide_torchtpu.kernels.fp8`):** Matches Flide's `float8_e4m3fn` per-output-row weight + dynamic per-token activation quantization (keeping GDN gate projections `in_proj_a`/`in_proj_b` in BF16), auto-dispatching to `vllm_torchtpu`'s `quantized_matmul` or standalone XLA FP8.
 - **Tensor Parallelism (`--tp 2/4`) & Data Parallelism (`--dp 8`):** Uses `torch.distributed` (`tpu_dist`) + rank-0 lockstep broadcast for TP and multi-worker replica pools for DP.
 
@@ -29,6 +29,7 @@ flide-tpu serve --model jaredpalmer/kev-27b --format drex --format-arg context=3
   --device tpu:0 --tp 2 --port 8000
 ```
 
-## Upstream Flide PR
+## Upstream Flide PR & Design RFC
 
-`upstream_pr/flide_backend_seam.patch` contains the minimal (~40 LOC) device-agnostic guard patch against `OmniJev/Flide v0.1.22` (`online.py:280`, `pack.py:108`, `engine.py:531`, `tp.py:153,204`) so native `flide serve --device tpu:0` works without `flide-tpu`.
+- `docs/RFC-001-flide-torchtpu.md`: Architecture RFC detailing multi-request flat batching, two-pass GDN forking, and Pallas block-sparse fork attention.
+- `upstream_pr/flide_backend_seam.patch`: Focused device-agnostic guard patch against `OmniJev/Flide v0.1.22` (`online.py`, `pack.py`, `engine.py`, `tp.py`) so native `flide serve --device tpu:0` works without `flide-tpu`.
