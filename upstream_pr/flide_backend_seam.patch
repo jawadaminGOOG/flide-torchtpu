@@ -12,6 +12,15 @@ index 1111111..2222222 100644
              if log_fn:
                  log_fn(f"warmup: {warmup} micro-batches in {time.perf_counter() - t0:.1f}s (not timed below)")
          t_start = time.perf_counter()
+@@ -558,7 +559,7 @@ class Engine:
+ 
+     def _host(self, y, head):
+         """Head outputs copied to the host without waiting, or left on the device for a head with `on_device`."""
+-        return _Kept(y) if self._kept(head) else y.float().to("cpu", non_blocking=True)
++        return _Kept(y) if self._kept(head) else y.float().to("cpu", non_blocking=self.backbone.device.type == "cuda")
+ 
+     @staticmethod
+     def _spots(plan: Plan):
 diff --git a/flide/runtime/online.py b/flide/runtime/online.py
 index 1111111..2222222 100644
 --- a/flide/runtime/online.py

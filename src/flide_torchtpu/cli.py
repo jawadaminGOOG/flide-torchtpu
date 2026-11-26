@@ -125,6 +125,18 @@ def install_flide_tpu_shims() -> None:
             return _orig_warmup(self)
 
         flide_engine.Engine.warmup = _tpu_warmup  # type: ignore[method-assign]
+
+        _orig_host = flide_engine.Engine._host
+
+        def _safe_host(self, y, head):
+            if is_tpu_device(getattr(self.backbone, "device", "")) or not torch.cuda.is_available():
+                if self._kept(head):
+                    return _orig_host(self, y, head)
+                synchronize(self.backbone.device)
+                return y.float().to("cpu", non_blocking=False)
+            return _orig_host(self, y, head)
+
+        flide_engine.Engine._host = _safe_host  # type: ignore[method-assign]
     except Exception as exc:
         log.debug("eager_tokens shim skipped: %s", exc)
 
