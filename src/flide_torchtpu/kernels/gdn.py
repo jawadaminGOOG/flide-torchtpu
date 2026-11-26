@@ -17,8 +17,8 @@ Backend dispatch on TPU:
      (O(1) XLA compile time even at T=20480, zero NaNs on correlated keys).
   3. `cpu` (for local unit tests on non-TPU hosts): exact PyTorch chunked `torch.linalg.solve_triangular`.
 """
-from __future__ import annotations
-
+import functools
+import inspect
 import logging
 import threading
 from typing import Callable
@@ -31,7 +31,7 @@ from ..device import is_tpu_device
 
 log = logging.getLogger("flide_torchtpu.gdn")
 
-_OP_CACHE: dict[tuple, Callable] = {}
+_OP_CACHE: dict = {}
 _OP_LOCK = threading.Lock()
 
 
@@ -322,7 +322,7 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
                 merged = jnp.where(pos < prefix_end, out_pre, out_br)
                 return merged.reshape(T, n_v, d_v).astype(qkv.dtype)
 
-            op_name = f"flide_tpu::gdn_v3_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}"
+            op_name = f"pallas::flide_gdn_v3_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}"
         else:
             # Standalone zero-dep JAX lax.while_loop chunked GDN with solve_triangular (O(1) XLA compile!)
             CHUNK = 64
@@ -466,7 +466,7 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
                 _, out_buf = lax.while_loop(br_cond, br_body, (jnp.int32(0), out_buf))
                 return out_buf[:T]
 
-            op_name = f"flide_tpu::gdn_scan_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}"
+            op_name = f"pallas::flide_gdn_scan_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}"
 
         _jax_gdn_two_pass.__annotations__ = {
             "qkv": jax.Array,
@@ -495,6 +495,10 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
         return op
 
 
+def get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, use_pallas_v3: bool) -> Callable:
+    return _get_tpu_gdn_op(n_kq, n_v, d_k, d_v, kernel_size, use_pallas_v3)
+
+
 def gdn_flat_two_pass(
     qkv: torch.Tensor,
     b: torch.Tensor,
@@ -514,11 +518,15 @@ def gdn_flat_two_pass(
     n_v: int,
     d_k: int,
     d_v: int,
+    *,
+    tpu_op: Callable | None = None,
 ) -> torch.Tensor:
     """Two-pass fork-safe GDN + Conv1D on a flat token stream `[T, conv_dim]` -> `[T, n_v, d_v]`."""
     if is_tpu_device(qkv.device):
-        use_pallas = has_vllm_torchtpu_gdn() and conv_bias is None
-        op = _get_tpu_gdn_op(n_kq, n_v, d_k, d_v, int(conv_weight.shape[-1]), use_pallas)
+        op = tpu_op
+        if op is None:
+            use_pallas = has_vllm_torchtpu_gdn() and conv_bias is None
+            op = _get_tpu_gdn_op(n_kq, n_v, d_k, d_v, int(conv_weight.shape[-1]), use_pallas)
         return op(
             qkv, b, a, conv_weight, a_log, dt_bias,
             prefix_cu, prefix_lens, n_prefixes,

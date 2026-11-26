@@ -4,10 +4,9 @@ Matches `flide/kernels/fp8.py` exactly:
   - Decoder projections quantized per output row (`amax / 448.0`) to `float8_e4m3fn`.
   - Small GDN gate projections (`in_proj_b`, `in_proj_a`) stay in 16-bit `tail` rows.
   - On TPU v7x, auto-dispatches to `vllm_torchtpu.layers.vllm.linear_common.quantized_matmul`
-    when installed, else standalone XLA FP8 dot_general via `pallas.jax_op`, else CPU reference.
+    when installed, else standalone XLA FP8 dot_general via `pallas.jax_op` (registered eagerly
+    outside `torch.compile`), else CPU reference.
 """
-from __future__ import annotations
-
 import logging
 import threading
 from typing import Any, Callable
@@ -26,7 +25,7 @@ _XLA_FP8_OP: Callable | None = None
 _XLA_FP8_LOCK = threading.Lock()
 
 
-def quantize_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize_rows(w: torch.Tensor) -> tuple:
     """(N, K) weight -> (N, K) float8_e4m3fn and (N,) float32 per-row scale."""
     wf = w.float()
     scale = wf.abs().amax(dim=1).clamp(min=1e-12) * (1.0 / FP8_MAX)
@@ -34,7 +33,7 @@ def quantize_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q.contiguous(), scale.contiguous()
 
 
-def _get_xla_fp8_op() -> Callable:
+def get_xla_fp8_op() -> Callable:
     global _XLA_FP8_OP
     if _XLA_FP8_OP is not None:
         return _XLA_FP8_OP
@@ -46,7 +45,6 @@ def _get_xla_fp8_op() -> Callable:
         from torch_tpu._internal import pallas
 
         def _fp8_mm_jax(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> jax.Array:
-            # Dynamic per-token activation quantization + row-wise FP8 weight matmul on TPU MXU.
             xf = x.astype(jnp.float32)
             x_scale = jnp.maximum(jnp.max(jnp.abs(xf), axis=-1, keepdims=True), 1e-12) * (1.0 / FP8_MAX)
             x_q = jnp.clip(xf / x_scale, -FP8_MAX, FP8_MAX).astype(jnp.float8_e4m3fn)
@@ -59,15 +57,9 @@ def _get_xla_fp8_op() -> Callable:
             y = y * x_scale * w_s[None, :]
             return y.astype(x.dtype)
 
-        _fp8_mm_jax.__annotations__ = {
-            "x": jax.Array,
-            "w_q": jax.Array,
-            "w_s": jax.Array,
-            "return": jax.Array,
-        }
-        op = pallas.jax_op("flide_tpu::fp8_rowwise_mm", _fp8_mm_jax)
+        op = pallas.jax_op("pallas::flide_fp8_rowwise_mm", _fp8_mm_jax)
 
-        def _fake(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+        def _fake(x: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor):
             del w_s
             return torch.empty(x.shape[0], w_q.shape[0], dtype=x.dtype, device=x.device)
 
@@ -100,6 +92,13 @@ class TpuFp8Weight:
         self.tail = None if tail is None else tail.contiguous()
         self.out_dtype = out_dtype
         self.shape = (self.q.shape[0] + (0 if self.tail is None else self.tail.shape[0]), self.q.shape[1])
+        self._tpu_op: Callable | None = None
+        if is_tpu_device(self.q.device):
+            if has_vllm_torchtpu_fp8():
+                from vllm_torchtpu.layers.vllm.linear_common import quantized_matmul
+                self._tpu_op = quantized_matmul
+            else:
+                self._tpu_op = get_xla_fp8_op()
 
     @classmethod
     def from_weight(cls, w: torch.Tensor, tail_rows: int = 0) -> "TpuFp8Weight":
@@ -110,12 +109,10 @@ class TpuFp8Weight:
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         x_2d = x.reshape(-1, x.shape[-1])
-        if is_tpu_device(x.device):
-            if has_vllm_torchtpu_fp8():
-                from vllm_torchtpu.layers.vllm.linear_common import quantized_matmul
-                y = quantized_matmul(x_2d, self.q, self.scale)
-            else:
-                y = _get_xla_fp8_op()(x_2d, self.q, self.scale)
+        if self._tpu_op is not None:
+            y = self._tpu_op(x_2d, self.q, self.scale)
+        elif is_tpu_device(x.device):
+            y = get_xla_fp8_op()(x_2d, self.q, self.scale)
         else:
             y = _cpu_fp8_mm(x_2d, self.q, self.scale, self.out_dtype)
         if self.tail is not None:

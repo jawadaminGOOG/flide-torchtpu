@@ -11,10 +11,11 @@ from typing import Any, ClassVar
 import numpy as np
 import torch
 
+from .. import has_vllm_torchtpu_gdn
 from ..device import configure_dynamo_for_tpu, dist_all_reduce, is_tpu_device, resolve_device
-from ..kernels.fork_attention import fork_attention
+from ..kernels.fork_attention import fork_attention, get_tpu_fork_attn_op
 from ..kernels.fp8 import TpuFp8Weight, mm
-from ..kernels.gdn import gdn_flat_two_pass
+from ..kernels.gdn import gdn_flat_two_pass, get_tpu_gdn_op
 from ..kernels.pointwise import add_rms, gate_out, gated_rms, qk_norm_rope, rms_norm, swiglu
 from ..loader import load_qwen35_weights
 
@@ -217,6 +218,12 @@ class Qwen35Tpu(_FlideBackbone):
                 w["A_log"] = m.A_log.data.float().contiguous()
                 w["dt_bias"] = m.dt_bias.data.float().contiguous()
                 w["gdn_dims"] = (m.num_k_heads, m.num_v_heads, m.head_k_dim, m.head_v_dim, m.key_dim, m.value_dim)
+                if is_tpu_device(self.device):
+                    use_pallas = has_vllm_torchtpu_gdn() and w["conv_b"] is None
+                    w["gdn_op"] = get_tpu_gdn_op(
+                        m.num_k_heads, m.num_v_heads, m.head_k_dim, m.head_v_dim,
+                        int(w["conv_w"].shape[-1]), use_pallas,
+                    )
             else:
                 m = layer.self_attn
                 hd = m.head_dim
@@ -228,6 +235,9 @@ class Qwen35Tpu(_FlideBackbone):
                     w["o"] = m.o_proj.weight.data
                 w["heads"] = (m.q_proj.weight.shape[0] // (2 * hd), m.k_proj.weight.shape[0] // hd, hd)
                 w["scaling"] = float(getattr(m, "scaling", hd ** -0.5))
+                if is_tpu_device(self.device):
+                    nh, nkv, hd = w["heads"]
+                    w["attn_op"] = get_tpu_fork_attn_op(nh, nkv, hd, w["scaling"])
 
             if quantize == "fp8" and fp8_store is None:
                 for key in ("gate_up", "down", "in", "out", "qkv", "o"):
@@ -303,6 +313,7 @@ class Qwen35Tpu(_FlideBackbone):
                     prefix_cu, prefix_lens, n_prefixes,
                     branch_cu, branch_lens, branch_h0, n_branches,
                     n_kq, n_v, d_k, d_v,
+                    tpu_op=w.get("gdn_op"),
                 )
                 y = gated_rms(o, z, m.norm.weight, m.norm.variance_epsilon)
                 d = mm(y, w["out"])
@@ -315,7 +326,7 @@ class Qwen35Tpu(_FlideBackbone):
                 k = p[:, nh * 2 * hd: nh * 2 * hd + nkv * hd].view(T, nkv, hd)
                 v = p[:, nh * 2 * hd + nkv * hd:].view(T, nkv, hd)
                 q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, m.q_norm.eps)
-                o = fork_attention(q, k, v, ranges, w["scaling"])
+                o = fork_attention(q, k, v, ranges, w["scaling"], tpu_op=w.get("attn_op"))
                 d = mm(gate_out(o, gate), w["o"])
 
             h, x_mlp = add_rms(h, d, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.eps)
