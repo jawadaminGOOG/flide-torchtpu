@@ -33,13 +33,18 @@ def is_tpu_backend_enabled() -> bool:
 
 
 def has_vllm_torchtpu_gdn() -> bool:
-    """True when vllm_torchtpu's Pallas GDN v3 kernel and torch_tpu pallas bridge are importable."""
+    """True when vllm_torchtpu's Pallas GDN v3 kernel with compatible signature is importable."""
     if os.environ.get("FLIDE_TPU_GDN_IMPL", "").strip().lower() in ("scan", "lax_scan", "torch"):
         return False
     try:
+        import inspect
         from torch_tpu._internal import pallas  # noqa: F401
         from vllm_torchtpu.kernels.gdn.v3 import wrapper  # noqa: F401
-        return hasattr(wrapper, "fused_conv1d_gdn")
+        fn = getattr(wrapper, "fused_conv1d_gdn", None)
+        if fn is None:
+            return False
+        params = set(inspect.signature(fn).parameters)
+        return {"conv_state", "recurrent_state", "query_start_loc", "state_indices", "distribution"} <= params
     except Exception:
         return False
 

@@ -340,94 +340,81 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
             lower_incl = idx_c[:, None] >= idx_c[None, :]
             eye_c = jnp.eye(CHUNK, dtype=jnp.float32)
 
-            def _scan_single_seq(qkv, b, a, conv_w, a_log, dt_bias, start, seq_len, init_conv, init_rec):
-                T, conv_dim = qkv.shape
-                # Pad input buffer once so dynamic_slice of CHUNK tokens never goes out of bounds
-                pad_tail = CHUNK + kernel_size
-                qkv_p = jnp.pad(qkv.astype(jnp.float32), ((0, pad_tail), (0, 0)))
-                b_p = jnp.pad(b.astype(jnp.float32), ((0, pad_tail), (0, 0)))
-                a_p = jnp.pad(a.astype(jnp.float32), ((0, pad_tail), (0, 0)))
-                w_c = conv_w[:, 0, :].astype(jnp.float32)  # [D, K]
-                neg_exp_a = -jnp.exp(a_log.astype(jnp.float32))[None, :]
-                dt_b = dt_bias.astype(jnp.float32)[None, :]
-                n_chunks_max = (T + CHUNK - 1) // CHUNK
+            def _run_seq_while(qkv_p, b_p, a_p, w_c, neg_exp_a, dt_b, start, seq_len, init_conv, init_rec, out_buf):
+                conv_dim = qkv_p.shape[1]
 
-                def chunk_body(carry, c_idx):
-                    S, c_state, out_buf = carry
-                    off = c_idx * CHUNK
-                    valid = jnp.clip(seq_len - off, 0, CHUNK)
-                    active = valid > 0
+                def cond_fn(carry):
+                    off, _, _, _ = carry
+                    return off < seq_len
 
-                    def _do_chunk(_):
-                        raw_x = lax.dynamic_slice(qkv_p, (start + off, 0), (CHUNK, conv_dim))
-                        x_full = jnp.concatenate([c_state, raw_x], axis=0)  # [K-1 + CHUNK, D]
-                        acc = jnp.zeros((CHUNK, conv_dim), dtype=jnp.float32)
-                        for kk in range(kernel_size):
-                            acc = acc + x_full[kk: kk + CHUNK] * w_c[:, kk][None, :]
-                        qkv_c = jax.nn.silu(acc)
-                        # Next conv window: last K-1 real tokens ending at `valid`
-                        new_c = lax.dynamic_slice(x_full, (valid, 0), (kernel_size - 1, conv_dim))
+                def body_fn(carry):
+                    off, S, c_state, ob = carry
+                    valid = jnp.minimum(seq_len - off, CHUNK)
 
-                        q_s = qkv_c[:, :key_dim].reshape(CHUNK, n_kq, d_k)
-                        k_s = qkv_c[:, key_dim: 2 * key_dim].reshape(CHUNK, n_kq, d_k)
-                        v_s = qkv_c[:, 2 * key_dim:].reshape(CHUNK, n_v, d_v)
-                        if repeat_factor > 1:
-                            q_s = jnp.repeat(q_s, repeat_factor, axis=1)
-                            k_s = jnp.repeat(k_s, repeat_factor, axis=1)
-                        q_s = q_s * jax.lax.rsqrt(jnp.sum(q_s * q_s, axis=-1, keepdims=True) + 1e-6) * scale
-                        k_s = k_s * jax.lax.rsqrt(jnp.sum(k_s * k_s, axis=-1, keepdims=True) + 1e-6)
+                    raw_x = lax.dynamic_slice(qkv_p, (start + off, 0), (CHUNK, conv_dim))
+                    x_full = jnp.concatenate([c_state, raw_x], axis=0)  # [K-1 + CHUNK, D]
+                    acc = jnp.zeros((CHUNK, conv_dim), dtype=jnp.float32)
+                    for kk in range(kernel_size):
+                        acc = acc + x_full[kk: kk + CHUNK] * w_c[:, kk][None, :]
+                    qkv_c = jax.nn.silu(acc)
+                    new_c = lax.dynamic_slice(x_full, (valid, 0), (kernel_size - 1, conv_dim))
 
-                        b_c = jax.nn.sigmoid(lax.dynamic_slice(b_p, (start + off, 0), (CHUNK, n_v)))
-                        a_c = lax.dynamic_slice(a_p, (start + off, 0), (CHUNK, n_v))
-                        g_c = neg_exp_a * jax.nn.softplus(a_c + dt_b)
+                    q_s = qkv_c[:, :key_dim].reshape(CHUNK, n_kq, d_k)
+                    k_s = qkv_c[:, key_dim: 2 * key_dim].reshape(CHUNK, n_kq, d_k)
+                    v_s = qkv_c[:, 2 * key_dim:].reshape(CHUNK, n_v, d_v)
+                    if repeat_factor > 1:
+                        q_s = jnp.repeat(q_s, repeat_factor, axis=1)
+                        k_s = jnp.repeat(k_s, repeat_factor, axis=1)
+                    q_s = q_s * jax.lax.rsqrt(jnp.sum(q_s * q_s, axis=-1, keepdims=True) + 1e-6) * scale
+                    k_s = k_s * jax.lax.rsqrt(jnp.sum(k_s * k_s, axis=-1, keepdims=True) + 1e-6)
 
-                        # Mask padding beyond `valid`
-                        m_tok = (idx_c < valid).astype(jnp.float32)
-                        g_c = g_c * m_tok[:, None]
-                        b_c = b_c * m_tok[:, None]
+                    b_c = jax.nn.sigmoid(lax.dynamic_slice(b_p, (start + off, 0), (CHUNK, n_v)))
+                    a_c = lax.dynamic_slice(a_p, (start + off, 0), (CHUNK, n_v))
+                    g_c = neg_exp_a * jax.nn.softplus(a_c + dt_b)
 
-                        # [H, CHUNK, D]
-                        qh = jnp.swapaxes(q_s, 0, 1)
-                        kh = jnp.swapaxes(k_s, 0, 1)
-                        vh = jnp.swapaxes(v_s, 0, 1)
-                        gh = jnp.swapaxes(g_c, 0, 1)
-                        bh = jnp.swapaxes(b_c, 0, 1)
+                    m_tok = (idx_c < valid).astype(jnp.float32)
+                    g_c = g_c * m_tok[:, None]
+                    b_c = b_c * m_tok[:, None]
 
-                        g_cum = jnp.cumsum(gh, axis=-1)
-                        g_diff = jnp.minimum(g_cum[:, :, None] - g_cum[:, None, :], 0.0)
-                        d_strict = jnp.where(strict_lower[None], jnp.exp(g_diff), 0.0)
-                        d_incl = jnp.where(lower_incl[None], jnp.exp(g_diff), 0.0)
+                    qh = jnp.swapaxes(q_s, 0, 1)
+                    kh = jnp.swapaxes(k_s, 0, 1)
+                    vh = jnp.swapaxes(v_s, 0, 1)
+                    gh = jnp.swapaxes(g_c, 0, 1)
+                    bh = jnp.swapaxes(b_c, 0, 1)
 
-                        k_beta = kh * bh[:, :, None]
-                        v_beta = vh * bh[:, :, None]
-                        A = eye_c[None] + jnp.einsum("hid,hjd->hij", k_beta, kh) * d_strict
-                        rhs = jnp.concatenate([v_beta, k_beta * jnp.exp(g_cum)[:, :, None]], axis=-1)
-                        sol = jax.scipy.linalg.solve_triangular(A, rhs, lower=True, unit_diagonal=True)
-                        U = sol[:, :, :d_v]
-                        W = sol[:, :, d_v:]
+                    g_cum = jnp.cumsum(gh, axis=-1)
+                    g_diff = jnp.minimum(g_cum[:, :, None] - g_cum[:, None, :], 0.0)
+                    d_strict = jnp.where(strict_lower[None], jnp.exp(g_diff), 0.0)
+                    d_incl = jnp.where(lower_incl[None], jnp.exp(g_diff), 0.0)
 
-                        v_new = U - jnp.einsum("hid,hdm->him", W, S)
-                        q_dec = qh * jnp.exp(g_cum)[:, :, None]
-                        o_inter = jnp.einsum("hid,hdm->him", q_dec, S)
-                        qk = jnp.einsum("hid,hjd->hij", qh, kh) * d_incl
-                        o_intra = jnp.einsum("hij,hjm->him", qk, v_new)
-                        o_chunk = jnp.swapaxes(o_inter + o_intra, 0, 1)  # [CHUNK, H, Dv]
+                    k_beta = kh * bh[:, :, None]
+                    v_beta = vh * bh[:, :, None]
+                    A = eye_c[None] + jnp.einsum("hid,hjd->hij", k_beta, kh) * d_strict
+                    rhs = jnp.concatenate([v_beta, k_beta * jnp.exp(g_cum)[:, :, None]], axis=-1)
+                    sol = jax.scipy.linalg.solve_triangular(A, rhs, lower=True, unit_diagonal=True)
+                    U = sol[:, :, :d_v]
+                    W = sol[:, :, d_v:]
 
-                        g_end = g_cum[:, jnp.maximum(valid - 1, 0)]
-                        k_sc = kh * jnp.exp(jnp.minimum(g_end[:, None] - g_cum, 0.0))[:, :, None] * m_tok[None, :, None]
-                        S_new = S * jnp.exp(g_end)[:, None, None] + jnp.einsum("hid,him->hdm", k_sc, v_new * m_tok[None, :, None])
+                    v_new = U - jnp.einsum("hid,hdm->him", W, S)
+                    q_dec = qh * jnp.exp(g_cum)[:, :, None]
+                    o_inter = jnp.einsum("hid,hdm->him", q_dec, S)
+                    qk = jnp.einsum("hid,hjd->hij", qh, kh) * d_incl
+                    o_intra = jnp.einsum("hij,hjm->him", qk, v_new)
+                    o_chunk = jnp.swapaxes(o_inter + o_intra, 0, 1)  # [CHUNK, H, Dv]
 
-                        # Write chunk outputs into out_buf (preserving slots past `valid`)
-                        prev_slice = lax.dynamic_slice(out_buf, (start + off, 0, 0), (CHUNK, n_v, d_v))
-                        merged_chunk = jnp.where(idx_c[:, None, None] < valid, o_chunk.astype(out_buf.dtype), prev_slice)
-                        out_new = lax.dynamic_update_slice(out_buf, merged_chunk, (start + off, 0, 0))
-                        return (S_new, new_c, out_new)
+                    g_end = g_cum[:, jnp.maximum(valid - 1, 0)]
+                    k_sc = kh * jnp.exp(jnp.minimum(g_end[:, None] - g_cum, 0.0))[:, :, None] * m_tok[None, :, None]
+                    S_new = S * jnp.exp(g_end)[:, None, None] + jnp.einsum("hid,him->hdm", k_sc, v_new * m_tok[None, :, None])
 
-                    return lax.cond(active, _do_chunk, lambda _: carry, None), None
+                    prev_slice = lax.dynamic_slice(ob, (start + off, 0, 0), (CHUNK, n_v, d_v))
+                    merged_chunk = jnp.where(idx_c[:, None, None] < valid, o_chunk.astype(ob.dtype), prev_slice)
+                    ob_new = lax.dynamic_update_slice(ob, merged_chunk, (start + off, 0, 0))
+                    return (off + CHUNK, S_new, new_c, ob_new)
 
-                out_init = jnp.zeros((T + pad_tail, n_v, d_v), dtype=qkv.dtype)
-                (S_fin, c_fin, out_fin), _ = lax.scan(chunk_body, (init_rec, init_conv, out_init), jnp.arange(n_chunks_max))
-                return S_fin, c_fin, out_fin[:T]
+                _, S_fin, c_fin, ob_fin = lax.while_loop(
+                    cond_fn, body_fn, (jnp.int32(0), init_rec, init_conv, out_buf)
+                )
+                return S_fin, c_fin, ob_fin
 
             def _jax_gdn_two_pass(
                 qkv, b, a, conv_weight, a_log, dt_bias,
@@ -436,47 +423,54 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
             ):
                 T, conv_dim = qkv.shape
                 p_max = prefix_lens.shape[0]
-                b_max = branch_lens.shape[0]
+                pad_tail = CHUNK + kernel_size
+                qkv_p = jnp.pad(qkv.astype(jnp.float32), ((0, pad_tail), (0, 0)))
+                b_p = jnp.pad(b.astype(jnp.float32), ((0, pad_tail), (0, 0)))
+                a_p = jnp.pad(a.astype(jnp.float32), ((0, pad_tail), (0, 0)))
+                w_c = conv_weight[:, 0, :].astype(jnp.float32)
+                neg_exp_a = -jnp.exp(a_log.astype(jnp.float32))[None, :]
+                dt_b = dt_bias.astype(jnp.float32)[None, :]
+
                 zero_conv = jnp.zeros((kernel_size - 1, conv_dim), dtype=jnp.float32)
                 zero_rec = jnp.zeros((n_v, d_k, d_v), dtype=jnp.float32)
+                pre_conv_all = jnp.zeros((p_max, kernel_size - 1, conv_dim), dtype=jnp.float32)
+                pre_rec_all = jnp.zeros((p_max, n_v, d_k, d_v), dtype=jnp.float32)
+                out_buf = jnp.zeros((T + pad_tail, n_v, d_v), dtype=qkv.dtype)
 
-                # Pass 1: Scan over prefix slots
-                def pre_step(out_acc, j):
+                # Pass 1: exact while_loop over active prefixes [0..n_prefixes)
+                def pre_cond(carry):
+                    return carry[0] < n_prefixes[0]
+
+                def pre_body(carry):
+                    j, ob, pc_all, pr_all = carry
                     s0 = prefix_cu[j]
                     slen = prefix_lens[j]
-                    active = (j < n_prefixes[0]) & (slen > 0)
+                    S_f, c_f, ob = _run_seq_while(qkv_p, b_p, a_p, w_c, neg_exp_a, dt_b, s0, slen, zero_conv, zero_rec, ob)
+                    pc_all = pc_all.at[j].set(c_f)
+                    pr_all = pr_all.at[j].set(S_f)
+                    return (j + 1, ob, pc_all, pr_all)
 
-                    def _run(_):
-                        S_f, c_f, o_f = _scan_single_seq(qkv, b, a, conv_weight, a_log, dt_bias, s0, slen, zero_conv, zero_rec)
-                        pos = jnp.arange(T, dtype=jnp.int32)
-                        m = (pos >= s0) & (pos < s0 + slen)
-                        return jnp.where(m[:, None, None], o_f, out_acc), (c_f, S_f)
+                _, out_buf, pre_conv_all, pre_rec_all = lax.while_loop(
+                    pre_cond, pre_body, (jnp.int32(0), out_buf, pre_conv_all, pre_rec_all)
+                )
 
-                    return lax.cond(active, _run, lambda _: (out_acc, (zero_conv, zero_rec)), None)
+                # Pass 2: exact while_loop over active branches [0..n_branches), reading parent state read-only!
+                def br_cond(carry):
+                    return carry[0] < n_branches[0]
 
-                out_acc = jnp.zeros((T, n_v, d_v), dtype=qkv.dtype)
-                out_acc, (pre_conv, pre_rec) = lax.scan(pre_step, out_acc, jnp.arange(p_max))
-
-                # Fork gather into distinct per-branch initial states
-                br_conv = pre_conv[branch_h0]
-                br_rec = pre_rec[branch_h0]
-
-                # Pass 2: Scan over branch slots
-                def br_step(out_acc, bi):
+                def br_body(carry):
+                    bi, ob = carry
                     s0 = branch_cu[bi]
                     slen = branch_lens[bi]
-                    active = (bi < n_branches[0]) & (slen > 0)
+                    parent = branch_h0[bi]
+                    _, _, ob = _run_seq_while(
+                        qkv_p, b_p, a_p, w_c, neg_exp_a, dt_b, s0, slen,
+                        pre_conv_all[parent], pre_rec_all[parent], ob,
+                    )
+                    return (bi + 1, ob)
 
-                    def _run(_):
-                        _, _, o_f = _scan_single_seq(qkv, b, a, conv_weight, a_log, dt_bias, s0, slen, br_conv[bi], br_rec[bi])
-                        pos = jnp.arange(T, dtype=jnp.int32)
-                        m = (pos >= s0) & (pos < s0 + slen)
-                        return jnp.where(m[:, None, None], o_f, out_acc), None
-
-                    return lax.cond(active, _run, lambda _: (out_acc, None), None)
-
-                out_acc, _ = lax.scan(br_step, out_acc, jnp.arange(b_max))
-                return out_acc
+                _, out_buf = lax.while_loop(br_cond, br_body, (jnp.int32(0), out_buf))
+                return out_buf[:T]
 
             op_name = f"flide_tpu::gdn_scan_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}"
 
