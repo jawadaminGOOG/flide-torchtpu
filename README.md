@@ -42,8 +42,9 @@ Benchmarked end-to-end with [DecisionX](https://github.com/jawadaminGOOG/Decisio
 | `Qwen/Qwen3.5-27B`\* | **Flide 0.1.22** (NVIDIA B200) | 80.7 d/s/c | 64.8 d/s/c | 23.0 d/s/c | 18.25× | — |
 | `Qwen/Qwen3.5-27B`\* | **flide-torchtpu 0.1.0** (Cloud TPU v7x) | 42.4 d/s/c | 38.7 d/s/c | 20.3 d/s/c | 17.99× | — |
 | `Qwen/Qwen3.5-27B`\* | **vLLM 0.34.0** (NVIDIA B200, APC ON) | 48.5 d/s/c | 20.8 d/s/c | 14.8 d/s/c | 1.13× | — |
+| `Qwen/Qwen3.5-27B`\* | **vllm-torchtpu 0.33.0** (Cloud TPU v7x, APC ON) | 19.7 d/s/c | 9.05 d/s/c | 3.62 d/s/c | 0.60× | — |
 
-\*Cross-engine `/v1/systemone` comparison on the base `Qwen/Qwen3.5-27B` checkpoint (`--format next_token` on Flide, `NextTokenStrategy` + APC on vLLM). On W2/W3, Cloud TPU v7x `flide-torchtpu` outperforms NVIDIA B200 `vLLM 0.34.0` by **1.86× (W2)** and **1.37× (W3)** per chip via exact state forking.
+\*Cross-engine `/v1/systemone` comparison on the base `Qwen/Qwen3.5-27B` checkpoint (`--format next_token` on Flide, `NextTokenStrategy` + APC on vLLM; `vllm-torchtpu` run with our `logprob_token_ids` gather fix). On identical Cloud TPU v7x hardware, `flide-torchtpu` outperforms `vllm-torchtpu` by **2.15× (W1)**, **4.28× (W2)**, and **5.61× (W3)** per chip — and outperforms NVIDIA B200 `vLLM 0.34.0` by **1.86× (W2)** and **1.37× (W3)**.
 
 ## Upstream Flide PR & Design RFC
 
