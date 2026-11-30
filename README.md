@@ -38,16 +38,16 @@ Benchmarked end-to-end with [DecisionX](https://github.com/jawadaminGOOG/Decisio
 | Model (BF16) | Engine & Accelerator | Peak W1 (1k/5Q) | Peak W2 (4k/15Q) | Peak W3 (16k/20Q) | W3 Forking Speedup | S1MB Acc / Brier (`n=100`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
 | `jaredpalmer/kev-27b` | **Flide 0.1.22** (NVIDIA B200) | 86.9 d/s/c | 70.2 d/s/c | 24.2 d/s/c | 18.76× | 99.0% / 0.0230 |
-| `jaredpalmer/kev-27b` | **flide-torchtpu 0.1.0** (Cloud TPU v7x) | 50.1 d/s/c | 52.4 d/s/c | 20.4 d/s/c (**84%**) | 18.10× | 99.0% / 0.0231 |
-| `OmniJev/OneJev1.6-4B` | **Flide 0.1.22** (NVIDIA B200) | 405.1 d/s/c | 323.6 d/s/c | 103.2 d/s/c | 16.45× | 91.0% / 0.1179 |
-| `OmniJev/OneJev1.6-4B` | **flide-torchtpu 0.1.0** (Cloud TPU v7x) | 165.2 d/s/c | 221.6 d/s/c | 89.6 d/s/c (**87%**) | 16.27× | 91.0% / 0.1172 |
+| `jaredpalmer/kev-27b` | **flide-torchtpu 0.1.0** (Cloud TPU v7x) | 50.1 d/s/c | 50.6 d/s/c | 20.4 d/s/c (**84%**) | 18.10× | 99.0% / 0.0231 |
+| `OmniJev/OneJev1.6-4B` | **Flide 0.1.22** (NVIDIA B200) | 399.7 d/s/c | 314.5 d/s/c | 103.2 d/s/c | 16.45× | 91.0% / 0.1179 |
+| `OmniJev/OneJev1.6-4B` | **flide-torchtpu 0.1.0** (Cloud TPU v7x) | 165.2 d/s/c | 173.4 d/s/c | 89.6 d/s/c (**87%**) | 16.27× | 91.0% / 0.1172 |
 | `Qwen/Qwen3.5-27B`[^qwen] | **Flide 0.1.22** (NVIDIA B200) | 80.7 d/s/c | 64.8 d/s/c | 23.0 d/s/c | 18.25× | — |
 | `Qwen/Qwen3.5-27B`[^qwen] | **flide-torchtpu 0.1.0** (Cloud TPU v7x) | 42.4 d/s/c | 38.7 d/s/c | 20.3 d/s/c | 17.99× | — |
 | `Qwen/Qwen3.5-27B`[^qwen] | **vLLM 0.34.0** (NVIDIA B200, APC ON) | 48.5 d/s/c | 20.8 d/s/c | 14.8 d/s/c | 1.13× | — |
 | `Qwen/Qwen3.5-27B`[^qwen] | **vllm-torchtpu 0.33.0** (Cloud TPU v7x, APC ON) | 19.7 d/s/c | 9.05 d/s/c | 3.62 d/s/c | 1.90× | — |
 
 [^fp8]: Dynamic per-token FP8 measured `max TVD = 0.0277` on TPU v7x (`0.0321–0.0401` on B200), above the `0.02` Gate 1 threshold; treat FP8 as experimental.
-[^shim]: v0.1 TPU numbers were collected through `flide-tpu serve-dist` (which applies `flide 0.1.22` runtime shims including disabling `eager_tokens` and packed warmup) with `FLIDE_TPU_FLAT_LADDER=1024,2048,4096,8192,20480` and `trials=1`.
+[^shim]: Peaks are closed-loop. v0.1 TPU numbers were collected through `flide-tpu serve-dist` (applying `flide==0.1.22` shims including disabling `eager_tokens` and packed warmup) with `FLIDE_TPU_FLAT_LADDER=1024,2048,4096,8192,20480` and `trials=1`. The B200 baseline ran seam-patched `flide 0.1.22` for same-version parity with TPU (an earlier unpatched `0.1.21` B200 run scored `96.0% / 0.0343` on OneJev S1MB). Pallas `interpret=True` CPU tests and a post-refactor TPU smoke check are deferred (the `jax_gdn_two_pass_while` refactor changed only its signature/comments).
 [^qwen]: Experimental cross-engine `/v1/systemone` check (`max TVD 0.023–0.061` across all four stacks; `vllm-torchtpu` ran `TP=2 DP=4` with [vllm-torchtpu#3922](https://github.com/vllm-project/vllm-torchtpu/pull/3922) vs. `flide-torchtpu` `TP=1 DP=8`; B200 `vLLM` swept to `c=16`). On TPU v7x, `flide-torchtpu` runs at **2.15× (W1)**, **4.28× (W2)**, and **5.60× (W3)** over `vllm-torchtpu` — and **1.86× (W2)** / **1.37× (W3)** over B200 `vLLM 0.34.0`.
 
 ## Upstream Flide PRs & Design RFC

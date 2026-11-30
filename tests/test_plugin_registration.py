@@ -43,14 +43,16 @@ def test_pure_numpy_runs_matches_group_transitions():
 
 
 def test_pep562_active_entrypoint_respects_backend(monkeypatch):
+    from importlib.metadata import EntryPoint
     import flide_torchtpu.backbones as bb_mod
 
+    ep = EntryPoint(name="qwen3_5_tpu", value="flide_torchtpu.backbones:ActiveQwen35Tpu", group="flide.backbones")
     monkeypatch.setenv("FLIDE_BACKEND", "tpu")
-    assert getattr(bb_mod, "ActiveQwen35Tpu") is Qwen35Tpu
+    assert ep.load() is Qwen35Tpu
 
     monkeypatch.setenv("FLIDE_BACKEND", "cuda")
     with pytest.raises(ImportError, match="flide-torchtpu inactive"):
-        getattr(bb_mod, "ActiveQwen35Tpu")
+        ep.load()
 
     with pytest.raises(AttributeError):
         getattr(bb_mod, "NonExistentBackbone")

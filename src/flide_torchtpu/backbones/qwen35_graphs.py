@@ -3,8 +3,8 @@
 Implements Flide's exact `RequestGraphs` flat-graph contract so `flide.runtime.online.Batcher`
 and `flide.runtime.engine.Engine._run_flat()` automatically batch multiple concurrent HTTP
 requests into one static-bucket XLA compiled step:
-  - `FLAT_LADDER = (512, 1024, 2048, 4096, 8192, 16384, 20480)` (only 7 shapes total,
-    covering W1 1k/5Q through W3 16k/20Q = ~19k tokens with zero eager fallback!).
+  - `FLAT_LADDER = (512, 1024, 2048, 4096, 8192, 16384, 20480)` (7 default shapes covering W1 1k/5Q
+    through W3 16k/20Q; configurable via `FLIDE_TPU_FLAT_LADDER`, e.g., 5 buckets `1024..20480`).
   - Supports `n=1`, `n>1`, `OneJev` slot reads, `Kev`/`Drex` multi-position pointer reads
     (`read_spots = True`), `block_attention = True`, and `prefix_attention = True`.
 """

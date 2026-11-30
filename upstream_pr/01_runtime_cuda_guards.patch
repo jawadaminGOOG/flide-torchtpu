@@ -36,10 +36,20 @@ index 3d32019..bd00145 100644
  
  def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float, window: int = 0,
 diff --git a/flide/runtime/engine.py b/flide/runtime/engine.py
-index e551865..13b7217 100644
+index e551865..781470c 100644
 --- a/flide/runtime/engine.py
 +++ b/flide/runtime/engine.py
-@@ -574,7 +574,8 @@ class Engine:
+@@ -466,7 +466,8 @@ class Engine:
+                 if self._budget_given or self.budget <= 4096:
+                     raise
+             gc.collect()
+-            torch.cuda.empty_cache()
++            if torch.cuda.is_available():
++                torch.cuda.empty_cache()
+             self.budget //= 2
+             log.info("budget %d tokens per micro-batch: a larger one does not fit beside the model, its graphs and the "
+                      "session cache (--budget sets it)", self.budget)
+@@ -574,7 +575,8 @@ class Engine:
              t0 = time.perf_counter()
              for mb in batches[len(batches) // 2: len(batches) // 2 + warmup]:
                  collect(launch(mb))
@@ -49,7 +59,7 @@ index e551865..13b7217 100644
              if log_fn:
                  log_fn(f"warmup: {warmup} micro-batches in {time.perf_counter() - t0:.1f}s (not timed below)")
          t_start = time.perf_counter()
-@@ -604,7 +605,7 @@ class Engine:
+@@ -604,7 +606,7 @@ class Engine:
  
      def _host(self, y, head):
          """Head outputs copied to the host without waiting, or left on the device for a head with `on_device`."""
