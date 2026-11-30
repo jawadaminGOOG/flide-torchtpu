@@ -43,10 +43,12 @@ def test_pure_numpy_runs_matches_group_transitions():
 
 
 def test_pep562_active_entrypoint_respects_backend(monkeypatch):
-    from importlib.metadata import EntryPoint
+    from importlib.metadata import entry_points
     import flide_torchtpu.backbones as bb_mod
 
-    ep = EntryPoint(name="qwen3_5_tpu", value="flide_torchtpu.backbones:ActiveQwen35Tpu", group="flide.backbones")
+    eps = list(entry_points(group="flide.backbones", name="qwen3_5_tpu"))
+    assert eps, "qwen3_5_tpu entry point missing from package metadata (check pyproject.toml)"
+    ep = eps[0]
     monkeypatch.setenv("FLIDE_BACKEND", "tpu")
     assert ep.load() is Qwen35Tpu
 

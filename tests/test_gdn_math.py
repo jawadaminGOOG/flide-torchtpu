@@ -274,4 +274,4 @@ def test_jax_gdn_two_pass_while_multichunk_and_zero_branches():
         n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
     )
     got0 = torch.from_numpy(jax.device_get(got0_jax).copy())
-    assert (got0[:p0] - ref0[:p0]).abs().max().item() < 1e-4
+    assert (got0 - ref0).abs().max().item() < 1e-4
