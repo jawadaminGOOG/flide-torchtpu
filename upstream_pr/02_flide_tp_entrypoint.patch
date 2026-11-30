@@ -1,0 +1,66 @@
+diff --git a/flide/runtime/tp.py b/flide/runtime/tp.py
+index b51d900..693bb9b 100644
+--- a/flide/runtime/tp.py
++++ b/flide/runtime/tp.py
+@@ -150,12 +150,24 @@ def _worker(rank, size, port, model_type, model_dir, device, dtype, options, bat
+ 
+ 
+ def launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict) -> TPBackbone:
+-    """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard."""
++    """Rank 0's backbone on `device` and size - 1 worker processes on the next GPUs, every one holding its shard.
++
++    For non-CUDA devices, dispatches to a `[project.entry-points."flide.tp"]` entry point matching `dev0.type`
++    with signature `(model_type, model_dir, device, dtype, size, options) -> TPBackbone`-compatible wrapper.
++    """
++    from importlib.metadata import entry_points
+     import torch.multiprocessing as mp
+ 
+     from .. import backbones
+ 
+     dev0 = torch.device(device)
++    if dev0.type != "cuda":
++        for ep in entry_points(group="flide.tp"):
++            if ep.name == dev0.type:
++                return ep.load()(model_type, model_dir, device, dtype, size, options)
++        raise ValueError(
++            f"tensor parallel on device {device!r} requires a 'flide.tp' entry point named {dev0.type!r}"
++        )
+     first = dev0.index or 0
+     if first + size > torch.cuda.device_count():
+         raise ValueError(f"tensor parallel over {size} GPUs from cuda:{first}: only {torch.cuda.device_count()} visible")
+diff --git a/tests/test_tp_entrypoint.py b/tests/test_tp_entrypoint.py
+new file mode 100644
+index 0000000..52b1ee1
+--- /dev/null
++++ b/tests/test_tp_entrypoint.py
+@@ -0,0 +1,30 @@
++"""CPU tests for non-CUDA `flide.tp` entry-point dispatch."""
++from importlib import metadata
++import types
++
++import pytest
++
++from flide.runtime import tp
++
++
++def test_launch_dispatches_to_matching_flide_tp_entrypoint(monkeypatch):
++    captured = {}
++
++    def _fake_launcher(model_type, model_dir, device, dtype, size, options):
++        captured["args"] = (model_type, model_dir, device, dtype, size, options)
++        return "fake-tp-backbone"
++
++    fake_ep = types.SimpleNamespace(name="cpu", load=lambda: _fake_launcher)
++    monkeypatch.setattr(metadata, "entry_points", lambda *, group=None: [fake_ep] if group == "flide.tp" else [])
++
++    out = tp.launch("qwen3_5", "/tmp/model", "cpu", "bfloat16", 2, {"opt": 1})
++    assert out == "fake-tp-backbone"
++    assert captured["args"] == ("qwen3_5", "/tmp/model", "cpu", "bfloat16", 2, {"opt": 1})
++
++
++def test_launch_raises_when_non_cuda_entrypoint_missing(monkeypatch):
++    monkeypatch.setattr(metadata, "entry_points", lambda *, group=None: [])
++    with pytest.raises(ValueError, match="flide.tp"):
++        tp.launch("qwen3_5", "/tmp/model", "cpu", "bfloat16", 2, {})
++
++# SPDX-License-Identifier: Apache-2.0

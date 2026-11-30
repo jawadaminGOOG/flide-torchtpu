@@ -4,7 +4,7 @@ Implements Flide's exact `RequestGraphs` flat-graph contract so `flide.runtime.o
 and `flide.runtime.engine.Engine._run_flat()` automatically batch multiple concurrent HTTP
 requests into one static-bucket XLA compiled step:
   - `FLAT_LADDER = (512, 1024, 2048, 4096, 8192, 16384, 20480)` (only 7 shapes total,
-    covering W1 1k/5Q through W3 16k/15Q = 18.3k tokens with zero eager fallback!).
+    covering W1 1k/5Q through W3 16k/20Q = ~19k tokens with zero eager fallback!).
   - Supports `n=1`, `n>1`, `OneJev` slot reads, `Kev`/`Drex` multi-position pointer reads
     (`read_spots = True`), `block_attention = True`, and `prefix_attention = True`.
 """
@@ -23,7 +23,6 @@ from ..device import configure_dynamo_for_tpu, is_tpu_device, synchronize
 log = logging.getLogger("flide_torchtpu.graphs")
 
 TPU_FLAT_LADDER: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384, 20480)
-FLAT_REQUESTS = 64
 P_MAX = 64
 B_MAX = 256
 R_MAX = 1024
@@ -34,7 +33,10 @@ def _parse_ladder_env() -> tuple[int, ...]:
     raw = os.environ.get("FLIDE_TPU_FLAT_LADDER", "").strip()
     if not raw:
         return TPU_FLAT_LADDER
-    return tuple(sorted(int(x.strip()) for x in raw.split(",") if x.strip()))
+    vals = sorted({int(x.strip()) for x in raw.split(",") if x.strip()})
+    if not vals or vals[0] <= 0:
+        raise ValueError(f"FLIDE_TPU_FLAT_LADDER must contain positive integers, got {raw!r}")
+    return tuple(vals)
 
 
 class TpuRequestGraphs:
@@ -185,9 +187,15 @@ class TpuRequestGraphs:
                 branch_cu[b] = at
                 branch_lens[b] = m
                 branch_h0[b] = j
-                for a in (spots[k] if spots else (m - 1,)):
-                    reads[nread] = at + int(a)
-                    nread += 1
+                if m == 0:
+                    fallback_pos = p0 + max(n - 1, 0)
+                    for _ in (spots[k] if spots else (0,)):
+                        reads[nread] = fallback_pos
+                        nread += 1
+                else:
+                    for a in (spots[k] if spots else (m - 1,)):
+                        reads[nread] = at + int(a)
+                        nread += 1
                 at += m
                 b += 1
         branch_cu[b:] = at
@@ -249,7 +257,11 @@ class TpuRequestGraphs:
         shapes = [("flat", T) for T in self.flat_ladder if max_tokens is None or T <= max_tokens]
         for sh in shapes:
             self.capture(sh)
-        (log_fn or log.info)("compiled %d TPU flat graphs in %.1fs", len(self.graphs), time.perf_counter() - t0)
+        msg = f"compiled {len(self.graphs)} TPU flat graphs in {time.perf_counter() - t0:.1f}s"
+        if log_fn is not None:
+            log_fn(msg)
+        else:
+            log.info(msg)
 
     def capture_all(self, log_fn=None, max_tokens: int | None = None) -> None:
         self.capture_flat(log_fn=log_fn, max_tokens=max_tokens)

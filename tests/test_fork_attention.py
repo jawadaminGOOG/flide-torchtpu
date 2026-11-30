@@ -177,3 +177,19 @@ def test_block_sparse_plan_high_sparsity_w2_multi_request():
     # Branch blocks [4096..6144) attend to their own 1024-token prefix (8 full blocks each -> 16 * 8 = 128 full blocks)
     branch_full = int(np.sum(blk_mask[32:48] == 2))
     assert branch_full == 128, f"Expected all 128 branch->prefix blocks marked full (2), got {branch_full}"
+
+
+def test_jax_block_sparse_plan_matches_numpy_at_shipped_tiles():
+    """Verify the shipped JAX block-sparse plan matches NumPy exactly at Pallas 256x512 tiles."""
+    import pytest
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from flide_torchtpu.kernels.fork_attention import build_block_sparse_plan_jax
+
+    T = 2048
+    ranges = _build_two_req_ranges(520, 610, 310, 290, T, block_attn=False).numpy()
+    np_mask, np_kidx = build_block_sparse_plan_np(ranges, block_q=256, block_k=512)
+    j_mask, j_kidx = build_block_sparse_plan_jax(jnp.asarray(ranges), T, block_q=256, block_k=512)
+    assert np.array_equal(np_mask, np.asarray(jax.device_get(j_mask)))
+    assert np.array_equal(np_kidx, np.asarray(jax.device_get(j_kidx)))

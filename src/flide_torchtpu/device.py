@@ -44,15 +44,6 @@ def synchronize(device: str | torch.device | None = None) -> None:
         torch.cuda.synchronize()
 
 
-def empty_cache(device: str | torch.device | None = None) -> None:
-    if device is not None and str(device).startswith("cuda") and torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        return
-    acc = getattr(torch, "accelerator", None)
-    if acc is not None and hasattr(acc, "empty_cache") and acc.is_available():
-        acc.empty_cache()
-
-
 def device_count() -> int:
     ensure_tpu_imported()
     acc = getattr(torch, "accelerator", None)
@@ -73,16 +64,6 @@ def configure_dynamo_for_tpu(cache_limit: int = 64) -> None:
             dynamo.config.recompile_limit = max(int(dynamo.config.recompile_limit), cache_limit)
     except Exception as exc:
         log.debug("could not configure torch._dynamo cache limits: %s", exc)
-
-
-def dist_world_size() -> int:
-    import torch.distributed as dist
-    return dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-
-
-def dist_rank() -> int:
-    import torch.distributed as dist
-    return dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
 
 
 def dist_all_reduce(x: torch.Tensor) -> torch.Tensor:
@@ -246,8 +227,13 @@ def launch_tpu_tp(model_type: str, model_dir: str, device: str, dtype: str,
     import torch.multiprocessing as mp
     from flide import backbones
 
+    if size < 1:
+        raise ValueError(f"TP size must be >= 1, got {size}")
     dev0 = resolve_device(device)
     first = dev0.index or 0
+    avail = device_count()
+    if avail > 0 and first + size > avail:
+        raise ValueError(f"requested TP={size} starting at tpu:{first}, but only {avail} TPU devices visible")
     port = _free_port()
     ctx = mp.get_context("spawn")
     conns, procs = [], []

@@ -19,9 +19,11 @@ class _MiniRMSNorm(nn.Module):
 
 
 class _MiniRotary(nn.Module):
-    def __init__(self, rot_dim: int):
+    def __init__(self, rot_dim: int = 8, *, config=None, device=None):
         super().__init__()
-        inv = 1.0 / (10000.0 ** (torch.arange(0, rot_dim, 2).float() / rot_dim))
+        if config is not None:
+            rot_dim = getattr(config, "rot_dim", rot_dim)
+        inv = 1.0 / (10000.0 ** (torch.arange(0, rot_dim, 2, device=device).float() / rot_dim))
         self.register_buffer("inv_freq", inv, persistent=False)
 
     def forward(self, h: torch.Tensor, pos3: torch.Tensor):
@@ -177,3 +179,33 @@ def test_negative_control_padding_contamination():
     tensors_bad[2] = ranges_bad
     out_bad = graphs._forward_step(*tensors_bad)[:nread]
     assert (out_clean - out_bad).abs().max().item() > 1e-2
+
+
+def test_flat_rung_limits_zero_branch_and_log_fn(monkeypatch):
+    """Cover bucket limits (empty, P_MAX, B_MAX, R_MAX, >max), zero-length branch read, and 1-arg log_fn."""
+    bb = build_mini_backbone(seed=31)
+    graphs = TpuRequestGraphs(bb, flat_ladder=(64, 128))
+
+    assert graphs.flat_rung(0, 10, 0, 1, 1) is None
+    assert graphs.flat_rung(65, 10, 0, 1, 1) is None
+    assert graphs.flat_rung(1, 10, 257, 1, 1) is None
+    assert graphs.flat_rung(1, 10, 1, 1, 1025) is None
+    assert graphs.flat_rung(1, 129, 1, 1, 1) is None
+    assert graphs.flat_rung(1, 64, 2, 1, 2) == 64
+    assert graphs.flat_rung(1, 65, 2, 1, 2) == 128
+
+    # Zero-length branch must read parent prefix's last token, never at-1
+    req = ([10, 11, 12, 13], [[], [20, 21]])
+    tensors, nread = graphs._stage_flat([req], 64)
+    reads = tensors[-1][:nread].tolist()
+    assert reads == [3, 5]
+
+    # capture_flat log_fn receives a single formatted string (Flide's Callable[[str], None] contract)
+    messages: list[str] = []
+    graphs.capture_flat(log_fn=messages.append, max_tokens=64)
+    assert len(messages) == 1 and "compiled" in messages[0]
+
+    # Custom ladder env validation
+    monkeypatch.setenv("FLIDE_TPU_FLAT_LADDER", "256, 128, 256")
+    g_env = TpuRequestGraphs(bb)
+    assert g_env.flat_ladder == (128, 256)

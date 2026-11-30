@@ -42,22 +42,23 @@ def test_pure_numpy_runs_matches_group_transitions():
     assert _pure_numpy_runs(np.zeros((0, 4), dtype=np.int32)) == 0
 
 
-def test_plugin_registers_into_flide_backbones_without_mutating_files(monkeypatch):
-    # Exercise real flide.backbones registry if flide is on sys.path (or synthetic stub)
-    fake_flide = types.ModuleType("flide")
-    fake_bb = types.ModuleType("flide.backbones")
-    registered = {}
+def test_pep562_active_entrypoint_respects_backend(monkeypatch):
+    import flide_torchtpu.backbones as bb_mod
 
-    def _register(cls):
-        for t in cls.model_types:
-            registered[t] = cls
-        return cls
+    monkeypatch.setenv("FLIDE_BACKEND", "tpu")
+    assert getattr(bb_mod, "ActiveQwen35Tpu") is Qwen35Tpu
 
-    fake_bb.register = _register  # type: ignore[attr-defined]
-    fake_flide.backbones = fake_bb  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "flide", fake_flide)
-    monkeypatch.setitem(sys.modules, "flide.backbones", fake_bb)
+    monkeypatch.setenv("FLIDE_BACKEND", "cuda")
+    with pytest.raises(ImportError, match="flide-torchtpu inactive"):
+        getattr(bb_mod, "ActiveQwen35Tpu")
 
-    fake_bb.register(Qwen35Tpu)
-    assert registered["qwen3_5"] is Qwen35Tpu
-    assert registered["qwen3_5_text"] is Qwen35Tpu
+    with pytest.raises(AttributeError):
+        getattr(bb_mod, "NonExistentBackbone")
+
+
+def test_is_tpu_available_false_when_no_tpu_devices(monkeypatch):
+    from flide_torchtpu import is_tpu_available
+
+    fake_torch_tpu = types.ModuleType("torch_tpu")
+    monkeypatch.setitem(sys.modules, "torch_tpu", fake_torch_tpu)
+    assert is_tpu_available() is False

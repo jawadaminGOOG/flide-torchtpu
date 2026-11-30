@@ -19,7 +19,15 @@ def is_tpu_available() -> bool:
             return bool(tpu_mod.is_available())
         except Exception:
             return False
-    return True
+    acc = getattr(torch, "accelerator", None)
+    if acc is not None and hasattr(acc, "current_accelerator"):
+        try:
+            cur = acc.current_accelerator()
+            if cur is not None and cur.type == "tpu":
+                return int(acc.device_count()) > 0
+        except Exception:
+            return False
+    return False
 
 
 def is_tpu_backend_enabled() -> bool:

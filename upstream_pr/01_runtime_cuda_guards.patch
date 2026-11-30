@@ -1,0 +1,145 @@
+diff --git a/flide/backbones/pack.py b/flide/backbones/pack.py
+index 91867cb..ae173dd 100644
+--- a/flide/backbones/pack.py
++++ b/flide/backbones/pack.py
+@@ -120,7 +120,7 @@ def pack(jobs: Sequence[Job], device) -> PackedBatch:
+     import numpy as np
+     import torch
+ 
+-    from ..kernels.attention import runs
++    from ..runtime.ranges import runs
+ 
+     bounds = []
+     for j, job in enumerate(jobs):
+diff --git a/flide/kernels/attention.py b/flide/kernels/attention.py
+index 3d32019..bd00145 100644
+--- a/flide/kernels/attention.py
++++ b/flide/kernels/attention.py
+@@ -409,18 +409,7 @@ def _groups_ref(lo1, hi1, lo2, hi2):
+     return torch.where(lo1 < hi1, 2 * lo1.long() + (lo2 < hi2).long(), -1)
+ 
+ 
+-def runs(ranges, by_row: bool = False) -> int:
+-    """Runs of consecutive rows of one group (see `block_ranges`) in host key ranges: [4, T], or [T, 4] with `by_row`."""
+-    import numpy as np
+-
+-    r = np.asarray(ranges)
+-    if by_row:
+-        r = r.T
+-    if settings.batch_invariant:
+-        g = np.where(r[0] < r[1], r[0].astype(np.int64) * 2 ** 32 + np.where(r[2] < r[3], r[2].astype(np.int64) + 1, 0), -1)
+-    else:
+-        g = np.where(r[0] < r[1], 2 * r[0].astype(np.int64) + (r[2] < r[3]), -1)
+-    return 1 + int(np.count_nonzero(g[1:] != g[:-1])) if g.size else 0
++from ..runtime.ranges import runs  # noqa: E402, F401
+ 
+ 
+ def attention(q, k1, v1, k2, v2, q_meta, k1_meta, k2_meta, ranges, scale: float, window: int = 0,
+diff --git a/flide/runtime/engine.py b/flide/runtime/engine.py
+index e551865..13b7217 100644
+--- a/flide/runtime/engine.py
++++ b/flide/runtime/engine.py
+@@ -574,7 +574,8 @@ class Engine:
+             t0 = time.perf_counter()
+             for mb in batches[len(batches) // 2: len(batches) // 2 + warmup]:
+                 collect(launch(mb))
+-            torch.cuda.synchronize()
++            if torch.cuda.is_available():
++                torch.cuda.synchronize()
+             if log_fn:
+                 log_fn(f"warmup: {warmup} micro-batches in {time.perf_counter() - t0:.1f}s (not timed below)")
+         t_start = time.perf_counter()
+@@ -604,7 +605,7 @@ class Engine:
+ 
+     def _host(self, y, head):
+         """Head outputs copied to the host without waiting, or left on the device for a head with `on_device`."""
+-        return _Kept(y) if self._kept(head) else y.float().to("cpu", non_blocking=True)
++        return _Kept(y) if self._kept(head) else y.float().to("cpu", non_blocking=self.backbone.device.type == "cuda")
+ 
+     @staticmethod
+     def _spots(plan: Plan):
+diff --git a/flide/runtime/ranges.py b/flide/runtime/ranges.py
+new file mode 100644
+index 0000000..3304f91
+--- /dev/null
++++ b/flide/runtime/ranges.py
+@@ -0,0 +1,18 @@
++"""Host-side key-range helpers shared by packing and attention kernels (no Triton import)."""
++from .. import settings
++
++
++def runs(ranges, by_row: bool = False) -> int:
++    """Runs of consecutive rows of one group (see `block_ranges`) in host key ranges: [4, T], or [T, 4] with `by_row`."""
++    import numpy as np
++
++    r = np.asarray(ranges)
++    if by_row:
++        r = r.T
++    if settings.batch_invariant:
++        g = np.where(r[0] < r[1], r[0].astype(np.int64) * 2 ** 32 + np.where(r[2] < r[3], r[2].astype(np.int64) + 1, 0), -1)
++    else:
++        g = np.where(r[0] < r[1], 2 * r[0].astype(np.int64) + (r[2] < r[3]), -1)
++    return 1 + int(np.count_nonzero(g[1:] != g[:-1])) if g.size else 0
++
++# SPDX-License-Identifier: Apache-2.0
+diff --git a/tests/test_non_cuda_runtime_guards.py b/tests/test_non_cuda_runtime_guards.py
+new file mode 100644
+index 0000000..f6f04ca
+--- /dev/null
++++ b/tests/test_non_cuda_runtime_guards.py
+@@ -0,0 +1,55 @@
++"""CPU tests for non-CUDA runtime guards (Triton-free runs() and Engine._host blocking D2H)."""
++import types
++
++import numpy as np
++import torch
++
++from flide import settings
++from flide.runtime.engine import Engine
++from flide.runtime.ranges import runs
++
++
++def test_runs_handles_both_batch_invariant_modes():
++    ranges = np.array([
++        [0, 1, 0, 0],
++        [0, 2, 0, 0],
++        [0, 2, 2, 3],
++        [0, 2, 2, 4],
++        [0, 2, 4, 5],
++    ], dtype=np.int32)
++    prev = settings.batch_invariant
++    try:
++        settings.batch_invariant = False
++        assert runs(ranges, by_row=True) == 2
++        assert runs(ranges.T, by_row=False) == 2
++        assert runs(np.zeros((0, 4), dtype=np.int32), by_row=True) == 0
++
++        settings.batch_invariant = True
++        assert runs(ranges, by_row=True) == 3
++    finally:
++        settings.batch_invariant = prev
++
++
++def test_engine_host_copy_uses_blocking_transfer_for_non_cuda():
++    seen = []
++
++    class _RecordingTensor:
++        def float(self):
++            return self
++
++        def to(self, device, non_blocking=False):
++            seen.append((device, non_blocking))
++            return torch.zeros(1)
++
++    eng = object.__new__(Engine)
++    eng.heads = {}
++    eng.backbone = types.SimpleNamespace(device=torch.device("cpu"))
++    eng._host(_RecordingTensor(), head=None)
++    assert seen == [("cpu", False)]
++
++    seen.clear()
++    eng.backbone = types.SimpleNamespace(device=torch.device("cuda:0"))
++    eng._host(_RecordingTensor(), head=None)
++    assert seen == [("cpu", True)]
++
++# SPDX-License-Identifier: Apache-2.0

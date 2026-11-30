@@ -158,3 +158,54 @@ def test_flat_two_pass_fork_parity_and_negative_control_clobber():
     bs0_1, bs1_1 = br_starts[1], br_starts[2]
     clobber_diff = (out_clobber[bs0_1:bs1_1] - out_fork[bs0_1:bs1_1]).abs().max().item()
     assert clobber_diff > 1e-2, f"Negative control failed: clobber diff was only {clobber_diff}"
+
+
+def test_jax_gdn_two_pass_while_matches_cpu_ref():
+    """Verify the shipped JAX lax.while_loop two-pass GDN matches the PyTorch reference on jax[cpu]."""
+    import pytest
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from flide_torchtpu.kernels.gdn import jax_gdn_two_pass_while
+
+    torch.manual_seed(2026)
+    n_kq, n_v, d_k, d_v, K = 2, 4, 8, 8, 4
+    conv_dim = 2 * n_kq * d_k + n_v * d_v
+    conv_w = torch.randn(conv_dim, 1, K) * 0.2
+    a_log = torch.randn(n_v) * 0.3 - 1.0
+    dt_bias = torch.randn(n_v) * 0.2
+
+    p0, p1 = 19, 15
+    b_lens = [9, 11, 7, 10]
+    h0_list = [0, 0, 1, 1]
+    T = 96
+    qkv = torch.randn(T, conv_dim)
+    b_raw = torch.randn(T, n_v)
+    a_raw = torch.randn(T, n_v)
+
+    prefix_cu = torch.tensor([0, p0, p0 + p1, p0 + p1], dtype=torch.int32)
+    prefix_lens = torch.tensor([p0, p1, 0], dtype=torch.int32)
+    n_pre = torch.tensor([2], dtype=torch.int32)
+    br_starts = [p0 + p1]
+    for bl in b_lens:
+        br_starts.append(br_starts[-1] + bl)
+    branch_cu = torch.tensor(br_starts + [br_starts[-1]], dtype=torch.int32)
+    branch_lens = torch.tensor(b_lens + [0], dtype=torch.int32)
+    branch_h0 = torch.tensor(h0_list + [0], dtype=torch.int32)
+    n_br = torch.tensor([len(b_lens)], dtype=torch.int32)
+
+    ref = _gdn_flat_two_pass_cpu(
+        qkv, b_raw, a_raw, conv_w, None, a_log, dt_bias,
+        prefix_cu, prefix_lens, n_pre, branch_cu, branch_lens, branch_h0, n_br,
+        n_kq, n_v, d_k, d_v,
+    )
+    got_jax = jax_gdn_two_pass_while(
+        jnp.asarray(qkv.numpy()), jnp.asarray(b_raw.numpy()), jnp.asarray(a_raw.numpy()),
+        jnp.asarray(conv_w.numpy()), jnp.asarray(a_log.numpy()), jnp.asarray(dt_bias.numpy()),
+        jnp.asarray(prefix_cu.numpy()), jnp.asarray(prefix_lens.numpy()), jnp.asarray(n_pre.numpy()),
+        jnp.asarray(branch_cu.numpy()), jnp.asarray(branch_lens.numpy()), jnp.asarray(branch_h0.numpy()),
+        jnp.asarray(n_br.numpy()),
+        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+    )
+    got = torch.from_numpy(jax.device_get(got_jax).copy())
+    assert (got - ref).abs().max().item() < 1e-4

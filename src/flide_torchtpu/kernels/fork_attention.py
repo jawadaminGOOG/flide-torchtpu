@@ -258,6 +258,38 @@ def _make_tpu_scan_fork_attn_op(hq: int, hkv: int, head_dim: int, scaling: float
     return op
 
 
+def build_block_sparse_plan_jax(
+    ranges_p,
+    T: int,
+    block_q: int = _PALLAS_BLOCK_Q,
+    block_k: int = _PALLAS_BLOCK_K,
+):
+    """Build exact block-sparse SMEM metadata `(blk_mask, k_idx)` in JAX."""
+    import jax.numpy as jnp
+    from jax import lax
+
+    Tp = int(ranges_p.shape[1])
+    nq = Tp // block_q
+    nk = Tp // block_k
+    r_blk = ranges_p.reshape(4, nq, block_q)
+    lo1_b = r_blk[0][:, :, None]
+    hi1_b = r_blk[1][:, :, None]
+    lo2_b = r_blk[2][:, :, None]
+    hi2_b = r_blk[3][:, :, None]
+
+    k0 = (jnp.arange(nk, dtype=jnp.int32) * block_k)[None, None, :]
+    k1 = k0 + block_k
+    has_any = ((hi1_b > lo1_b) & (lo1_b < k1) & (hi1_b > k0)) | ((hi2_b > lo2_b) & (lo2_b < k1) & (hi2_b > k0))
+    has_all = (k1 <= T) & (((lo1_b <= k0) & (hi1_b >= k1)) | ((lo2_b <= k0) & (hi2_b >= k1)))
+    blk_mask = jnp.where(jnp.all(has_all, axis=1), 2, jnp.where(jnp.any(has_any, axis=1), 1, 0)).astype(jnp.int32)
+
+    k_ar = jnp.broadcast_to(jnp.arange(nk, dtype=jnp.int32)[None, :], (nq, nk))
+    first_active = jnp.argmax(blk_mask > 0, axis=-1, keepdims=True).astype(jnp.int32)
+    prev_active = lax.associative_scan(jnp.maximum, jnp.where(blk_mask > 0, k_ar, -1), axis=-1)
+    k_idx = jnp.where(prev_active >= 0, prev_active, first_active).astype(jnp.int32)
+    return blk_mask, k_idx
+
+
 def _make_tpu_pallas_fork_attn_op(
     hq: int,
     hkv: int,
@@ -317,25 +349,7 @@ def _make_tpu_pallas_fork_attn_op(
         v_h = jnp.transpose(v_p, (1, 0, 2))
 
         ranges_p = jnp.pad(ranges.astype(jnp.int32), ((0, 0), (0, pad_t))) if pad_t else ranges.astype(jnp.int32)
-
-        # Build exact block-sparse SMEM plan [NQ, NK]: 0=skip, 1=partial, 2=full unmasked
-        r_blk = ranges_p.reshape(4, nq, _bq)
-        lo1_b = r_blk[0][:, :, None]
-        hi1_b = r_blk[1][:, :, None]
-        lo2_b = r_blk[2][:, :, None]
-        hi2_b = r_blk[3][:, :, None]
-
-        k0 = (jnp.arange(nk, dtype=jnp.int32) * _bk)[None, None, :]
-        k1 = k0 + _bk
-        has_any = ((hi1_b > lo1_b) & (lo1_b < k1) & (hi1_b > k0)) | ((hi2_b > lo2_b) & (lo2_b < k1) & (hi2_b > k0))
-        has_all = (k1 <= T) & (((lo1_b <= k0) & (hi1_b >= k1)) | ((lo2_b <= k0) & (hi2_b >= k1)))
-        blk_mask = jnp.where(jnp.all(has_all, axis=1), 2, jnp.where(jnp.any(has_any, axis=1), 1, 0)).astype(jnp.int32)
-
-        # Static-index carry-forward table so Mosaic elides HBM->VMEM DMA on skipped K/V tiles
-        k_ar = jnp.broadcast_to(jnp.arange(nk, dtype=jnp.int32)[None, :], (nq, nk))
-        first_active = jnp.argmax(blk_mask > 0, axis=-1, keepdims=True).astype(jnp.int32)
-        prev_active = lax.associative_scan(jnp.maximum, jnp.where(blk_mask > 0, k_ar, -1), axis=-1)
-        k_idx = jnp.where(prev_active >= 0, prev_active, first_active).astype(jnp.int32)
+        blk_mask, k_idx = build_block_sparse_plan_jax(ranges_p, T, block_q=_bq, block_k=_bk)
 
         # Compact (Tp, 128) VMEM layout (DMA'd once per Q-block, expanded in VMEM only on partial blocks)
         lo1_2d = jnp.broadcast_to(ranges_p[0][:, None], (Tp, 128))

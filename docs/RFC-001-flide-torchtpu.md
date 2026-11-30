@@ -63,17 +63,16 @@ flowchart TB
     TB --> TD
 ```
 
-### Runtime Touchpoints in `OmniJev/Flide`
+### Runtime Touchpoints in `OmniJev/Flide` (`main` `v0.2.1`, split into 2 PRs)
 
-The accompanying upstream patch modifies five spots across four files in Flide's core runtime:
+`flide/runtime/online.py` already guards `torch.cuda.set_device` on `main`. The remaining touchpoints are split into two single-change patches (`01_runtime_cuda_guards.patch` and `02_flide_tp_entrypoint.patch`):
 
-| Runtime Component | Current Behavior | Change in Upstream PR | CUDA Impact |
+| Runtime Component | Current Behavior (`main` `86e372f`) | Change in Upstream PR | CUDA Impact |
 | :--- | :--- | :--- | :--- |
-| **Online Batcher Thread** (`online.py`) | Calls `torch.cuda.set_device(...)` unconditionally in the worker loop | Guard with `dev.type == "cuda"` and `torch.cuda.is_available()` | Unchanged |
-| **Micro-Batch Packer** (`pack.py`) | Imports `runs()` from the Triton attention kernel module | Fall back to a pure-NumPy run counter when Triton is not installed | Unchanged |
-| **Offline Warmup Sync** (`engine.py`) | Calls `torch.cuda.synchronize()` unconditionally after warmup | Guard with `torch.cuda.is_available()` (matching end-of-forward sync) | Unchanged |
-| **Host Output Transfer** (`engine.py`) | Calls `y.float().to("cpu", non_blocking=True)` unconditionally even when `done` event is `None` on non-CUDA devices | Use `non_blocking=self.backbone.device.type == "cuda"` so non-CUDA D2H transfers finish before host readout | Unchanged |
-| **Tensor-Parallel Launcher** (`tp.py`) | Hardcodes NCCL and CUDA device indexing for `--tp > 1` | Dispatch non-CUDA devices to a matching `flide.tp` entry point | Unchanged |
+| **Micro-Batch Packer** (`flide/backbones/pack.py`, `flide/runtime/ranges.py`) | Imports pure-NumPy `runs()` from Triton-importing `flide/kernels/attention.py` | Move `runs()` to Triton-free `flide/runtime/ranges.py` and re-export from `attention.py` (PR 1) | Unchanged |
+| **Offline Warmup Sync** (`flide/runtime/engine.py`) | Calls `torch.cuda.synchronize()` unconditionally after warmup | Guard with `torch.cuda.is_available()` (PR 1) | Unchanged |
+| **Host Output Transfer** (`flide/runtime/engine.py`) | Calls `y.float().to("cpu", non_blocking=True)` unconditionally | Use `non_blocking=self.backbone.device.type == "cuda"` (PR 1) | Unchanged |
+| **Tensor-Parallel Launcher** (`flide/runtime/tp.py`) | Hardcodes NCCL and CUDA device indexing for `--tp > 1` | Dispatch non-CUDA devices to a matching `flide.tp` entry point (PR 2) | Unchanged |
 
 ---
 
@@ -130,7 +129,7 @@ flowchart LR
 | **Coarse static flat-graph bucket ladder** (`512` to `20,480` tokens, covering 16k-context + 20-question bundles without eager fallback) | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/backbones/qwen35_graphs.py` |
 | **Dual-path two-pass Gated DeltaNet** (auto-dispatches to Pallas GDN v3 when installed; standalone JAX `lax.while_loop` + `solve_triangular` fallback with O(1) compile time) | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/kernels/gdn.py`; upstream Pallas GDN v3 in [vllm-project/vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu) |
 | **Custom Pallas block-sparse VMEM-skip Fork Attention** (`256×512` GQA-shared Mosaic kernel via `PrefetchScalarGridSpec` with runtime-dynamic dual-span SMEM skip, plus `jax.lax.scan` fallback) | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/kernels/fork_attention.py`; Mosaic SMEM prefetch pattern from [jax-ml/jax](https://github.com/jax-ml/jax) (`splash_attention`) |
-| **Row-wise FP8 (`float8_e4m3fn`) matmul** (per-output-row weight scales + dynamic per-token activation scaling; GDN gates `in_proj_a`/`in_proj_b` kept in BF16) | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/kernels/fp8.py`; upstream TPU quantized matmul in [vllm-project/vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu) |
+| **Row-wise FP8 (`float8_e4m3fn`) matmul** (per-output-row weight scales + dynamic per-token activation scaling; GDN gates `in_proj_a`/`in_proj_b` kept in BF16) | **Experimental in v0.1** (`max TVD 0.0277`, above `0.02` Gate 1) | `flide-torchtpu`: `src/flide_torchtpu/kernels/fp8.py`; upstream TPU quantized matmul in [vllm-project/vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu) |
 | **CPU-staged safetensors loader + `tpu_dist` TP (`TP=2/4`) and multi-replica DP (`DP=8`)** | **Implemented in v0.1** | `flide-torchtpu`: `src/flide_torchtpu/loader.py`, `device.py`, `cli.py` |
 | **Additional backbones (`gemma4`, `qwen2`, `qwen3`, `qwen3_5_moe`)** | **Roadmap** | CUDA backbone contracts in [OmniJev/Flide](https://github.com/OmniJev/Flide) (`flide/backbones/`) |
 | **Session-cache prefix continuation & multimodal vision compilation** | **Roadmap** | Session graph contract in [OmniJev/Flide](https://github.com/OmniJev/Flide) (`flide/runtime/session.py`) |
@@ -145,7 +144,7 @@ flowchart LR
 2. **Probability Integrity and Calibration Parity:** End-to-end verification via [DecisionX](https://github.com/jawadaminGOOG/DecisionX) (`decisionx verify`) checks bundled-vs-isolated Total Variation Distance (`max TVD < 0.02`, `mean TVD < 0.005`, zero top-1 flips) and `S1MB (n=100)` calibration accuracy/Brier score against an NVIDIA B200 Flide baseline:
    - `jaredpalmer/kev-27b` (BF16): TPU v7x `max TVD = 0.00771`, `S1MB = 99.0%` (`Brier = 0.0231`) vs. NVIDIA B200 `max TVD = 0.01122`, `S1MB = 99.0%` (`Brier = 0.0230`); W3 (16k/20Q) state-forking speedup `18.10x` (`103.8%` of theoretical token-work reduction).
    - `OmniJev/OneJev1.6-4B` (BF16): TPU v7x `max TVD = 0.00629`, `S1MB = 91.0%` (`Brier = 0.1172`) vs. NVIDIA B200 `max TVD = 0.00850`, `S1MB = 91.0%` (`Brier = 0.1179`); W3 state-forking speedup `16.27x` (`93.3%` efficiency).
-3. **Cross-Accelerator and Cross-Engine Pareto Benchmarks:** Standardized closed-loop and open-loop latency-throughput frontiers across `W1` (1k/5Q), `W2` (4k/15Q), and `W3` (16k/20Q) are published in [DecisionX](https://github.com/jawadaminGOOG/DecisionX). On `W3`, Cloud TPU v7x (`flide-torchtpu`) reaches `84–87%` of NVIDIA B200 (`Flide 0.1.22`) per-chip throughput (`20.4` vs `24.2` d/s/c on `kev-27b`; `89.6` vs `103.2` d/s/c on `OneJev1.6-4B`). On `Qwen/Qwen3.5-27B` (`/v1/systemone`, BF16), `flide-torchtpu` on Cloud TPU v7x outperforms `vllm-torchtpu 0.33.0` (`TP=2 DP=4`, APC ON, with explicit `logprob_token_ids` gather support) by `2.15x` on W1 (`42.4` vs `19.7` d/s/c), `4.28x` on W2 (`38.7` vs `9.05` d/s/c), and `5.61x` on W3 (`20.3` vs `3.62` d/s/c), and outperforms NVIDIA B200 `vLLM 0.34.0` (APC ON) per chip by `1.86x` on W2 (`38.7` vs `20.8` d/s/c) and `1.37x` on W3 (`20.3` vs `14.8` d/s/c).
+3. **Cross-Accelerator and Cross-Engine Pareto Benchmarks:** Standardized closed-loop and open-loop latency-throughput frontiers across `W1` (1k/5Q), `W2` (4k/15Q), and `W3` (16k/20Q) are published in [DecisionX](https://github.com/jawadaminGOOG/DecisionX) (v0.1 TPU runs executed via `flide-tpu serve-dist` shims). On `W3`, Cloud TPU v7x (`flide-torchtpu`) reaches `84–87%` of NVIDIA B200 (`Flide 0.1.22`) per-chip throughput (`20.4` vs `24.2` d/s/c on `kev-27b`; `89.6` vs `103.2` d/s/c on `OneJev1.6-4B`). On the experimental `Qwen/Qwen3.5-27B` (`/v1/systemone`, BF16, `max TVD 0.023–0.061`) comparison, `flide-torchtpu` (`TP=1 DP=8`) on Cloud TPU v7x runs at `2.15x` on W1 (`42.4` vs `19.7` d/s/c), `4.28x` on W2 (`38.7` vs `9.05` d/s/c), and `5.60x` on W3 (`20.3` vs `3.62` d/s/c) over `vllm-torchtpu 0.33.0` (`TP=2 DP=4`, APC ON, with [vllm-torchtpu#3922](https://github.com/vllm-project/vllm-torchtpu/pull/3922)), and `1.86x` on W2 (`38.7` vs `20.8` d/s/c) / `1.37x` on W3 (`20.3` vs `14.8` d/s/c) over NVIDIA B200 `vLLM 0.34.0` (APC ON, swept to `c=16`). Note: `torch_tpu._internal.pallas.jax_op` is currently an internal TorchTPU API and is tracked as a version-pinning risk until stabilized upstream.
 
 ---
 

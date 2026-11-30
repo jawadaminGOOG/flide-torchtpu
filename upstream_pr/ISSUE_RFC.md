@@ -1,24 +1,28 @@
-# Issue: Out-of-Tree Accelerator Plugin Support (Runtime CUDA Guards + `flide.tp` Entry Point)
+# runtime: guard CUDA-only calls so non-CUDA backbone plugins can serve
 
-## Summary
+## Question
 
-Per `CONTRIBUTING.md`, opening this issue before submitting a small engine PR (`flide/runtime/`).
+Per `CONTRIBUTING.md`, checking with maintainers before opening two small engine PRs under `flide/runtime/` (split so each PR makes one focused change):
 
-Flide already provides `[project.entry-points."flide.backbones"]` and guards most CUDA calls in `Engine`. Five remaining unconditional CUDA/Triton assumptions in `flide/runtime/` currently block out-of-tree accelerator plugins (such as our independent open-source Apache-2.0 TorchTPU backend, [jawadaminGOOG/flide-torchtpu](https://github.com/jawadaminGOOG/flide-torchtpu)) from running via native `flide serve --device tpu:0`.
+Flide already exposes `[project.entry-points."flide.backbones"]` and guards `torch.cuda.set_device` in `flide/runtime/online.py`. Three small CUDA/Triton assumptions remain in `flide/runtime/` and `flide/backbones/pack.py` that prevent out-of-tree non-CUDA backbone plugins (such as our Apache-2.0 TorchTPU plugin, [jawadaminGOOG/flide-torchtpu](https://github.com/jawadaminGOOG/flide-torchtpu)) from running without runtime monkeypatches:
 
-## Proposed Engine Changes (~45 LOC across 4 files, zero new dependencies)
+1. **PR 1 — Runtime CUDA/Triton guards (`01_runtime_cuda_guards.patch`):**
+   - Move pure-NumPy `runs()` from `flide/kernels/attention.py` into a Triton-free `flide/runtime/ranges.py` (re-exported by `flide/kernels/attention.py` and imported by `flide/backbones/pack.py`, preserving `settings.batch_invariant` behavior).
+   - Guard `torch.cuda.synchronize()` after warmup in `flide/runtime/engine.py` with `if torch.cuda.is_available():`.
+   - Use `non_blocking=self.backbone.device.type == "cuda"` in `Engine._host` so non-CUDA D2H transfers finish before host readout when no CUDA event is recorded.
+   - Includes CPU tests in `tests/test_non_cuda_runtime_guards.py`.
+2. **PR 2 — `flide.tp` entry-point dispatch (`02_flide_tp_entrypoint.patch`, follow-up after PR 1):**
+   - Dispatch `flide/runtime/tp.py:launch` for `dev0.type != "cuda"` to a matching `[project.entry-points."flide.tp"]` entry point `(model_type, model_dir, device, dtype, size, options)`, mirroring `flide.backbones`.
+   - Includes CPU tests in `tests/test_tp_entrypoint.py`.
 
-1. `flide/runtime/online.py`: Guard `torch.cuda.set_device(dev)` in `Batcher._loop` when `dev.type != "cuda"`.
-2. `flide/runtime/pack.py`: Fall back to a pure-NumPy run counter when `flide.kernels.attention` cannot import Triton on non-CUDA hosts.
-3. `flide/runtime/engine.py`: Guard `torch.cuda.synchronize()` after warmup micro-batches, and use `non_blocking=self.backbone.device.type == "cuda"` in `Engine._host` so non-CUDA D2H transfers finish before host readout when no CUDA event is recorded.
-4. `flide/runtime/tp.py`: Dispatch `--tp > 1` on non-CUDA devices to a matching `[project.entry-points."flide.tp"]` entry point.
+All CUDA paths stay unchanged with zero new dependencies in Flide core. Would maintainers be open to PR 1 first, followed by PR 2?
 
-All existing CUDA paths are unchanged and verified on NVIDIA B200 (`OmniJev/OneJev1.6-4B` and `jaredpalmer/kev-27b` across `TP=1/2/4`).
+- **Design RFC:** [RFC-001](https://github.com/jawadaminGOOG/flide-torchtpu/blob/main/docs/RFC-001-flide-torchtpu.md)
+- **Out-of-Tree Plugin (Apache-2.0):** [jawadaminGOOG/flide-torchtpu](https://github.com/jawadaminGOOG/flide-torchtpu)
+- **Benchmarks:** [jawadaminGOOG/DecisionX](https://github.com/jawadaminGOOG/DecisionX)
 
-## Full Design RFC & Companion Repos
+## Environment
 
-- **RFC:** [RFC-001: Out-of-Tree Accelerator Plugin Support and TorchTPU Backend for Flide](https://github.com/jawadaminGOOG/flide-torchtpu/blob/main/docs/RFC-001-flide-torchtpu.md)
-- **Out-of-Tree Plugin (Apache-2.0, independent community contribution):** [jawadaminGOOG/flide-torchtpu](https://github.com/jawadaminGOOG/flide-torchtpu)
-- **Cross-Accelerator Benchmarks:** [jawadaminGOOG/DecisionX](https://github.com/jawadaminGOOG/DecisionX)
-
-Would maintainers be open to a focused PR with these five runtime guards and the `flide.tp` entry point?
+- Flide version (`pip show flide`): `main` (`v0.2.1`, commit `86e372f`; plugin tested on `v0.1.22`)
+- GPU: NVIDIA B200 (regression check) and Google Cloud TPU v7x (plugin target)
+- Model: `OmniJev/OneJev1.6-4B`, `jaredpalmer/kev-27b`

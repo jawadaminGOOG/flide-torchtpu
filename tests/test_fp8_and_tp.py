@@ -112,3 +112,37 @@ def test_tp2_sharding_matches_tp1_exactly():
         mlp_full = swiglu(x @ bb_full._w[i]["gate_up"].T, bb_full._w[i]["inter"]) @ bb_full._w[i]["down"].T
         mlp_tp = sum(swiglu(x @ rb._w[i]["gate_up"].T, rb._w[i]["inter"]) @ rb._w[i]["down"].T for rb in rank_bbs)
         assert (mlp_full - mlp_tp).abs().max().item() < 1e-4, f"Layer {i} MLP TP mismatch"
+
+
+def test_loader_safetensors_tied_and_tp2(tmp_path):
+    """Exercise load_qwen35_weights on real safetensors with both tied lm_head and TP=2 sharding."""
+    import pytest
+
+    st_torch = pytest.importorskip("safetensors.torch")
+    from flide_torchtpu.loader import load_qwen35_weights
+
+    torch.manual_seed(41)
+    src_lm = _MiniQwen35CausalLM().eval()
+    # Save weights WITHOUT lm_head.weight to verify tied-embedding fallback
+    sd = {k: v.contiguous() for k, v in src_lm.state_dict().items() if k != "lm_head.weight"}
+    st_torch.save_file(sd, str(tmp_path / "model.safetensors"))
+
+    with torch.device("meta"):
+        dst_lm = _MiniQwen35CausalLM()
+    dst_lm.get_input_embeddings = lambda: dst_lm.model.embed_tokens
+    load_qwen35_weights(dst_lm, str(tmp_path), torch.device("cpu"), torch.float32)
+
+    assert not dst_lm.lm_head.weight.is_meta
+    assert torch.equal(dst_lm.lm_head.weight, src_lm.model.embed_tokens.weight)
+
+    # Also verify TP=2 sharding through load_qwen35_weights updates linear_attn dims and slices weights
+    with torch.device("meta"):
+        tp_lm = _MiniQwen35CausalLM()
+    tp_lm.get_input_embeddings = lambda: tp_lm.model.embed_tokens
+    _, cuts = load_qwen35_weights(
+        tp_lm, str(tmp_path), torch.device("cpu"), torch.float32,
+        tp=(1, 2), layer_types=list(src_lm.model.config.layer_types),
+    )
+    assert cuts is not None
+    assert tp_lm.model.layers[0].linear_attn.num_v_heads == 2
+    assert tp_lm.model.layers[0].mlp.gate_proj.weight.shape[0] == 64
