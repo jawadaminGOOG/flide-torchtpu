@@ -17,10 +17,20 @@ Out-of-tree **TorchTPU** backend plugin for [OmniJev/Flide](https://github.com/O
 
 ## Quick Start (`flide==0.1.22` via `flide-tpu` shim CLI)[^shim]
 
-```bash
-pip install "git+https://github.com/OmniJev/Flide.git@v0.1.22"
-pip install -e /path/to/flide-torchtpu
+Install from PyPI on a Cloud TPU VM (Python 3.11+), mirroring [`vllm-torchtpu`](https://pypi.org/project/vllm-torchtpu/)'s PyTorch CPU wheel index so `torch` does not pull CUDA libraries onto TPU hosts:
 
+```bash
+# Using uv (recommended)
+UV_TORCH_BACKEND=cpu uv pip install flide-torchtpu
+
+# Or using pip
+pip install --extra-index-url https://download.pytorch.org/whl/cpu flide-torchtpu
+
+# Or editable source install
+UV_TORCH_BACKEND=cpu uv pip install -e /path/to/flide-torchtpu
+```
+
+```bash
 # Single-replica serving on Cloud TPU v7x
 flide-tpu serve --model OmniJev/OneJev1.6-4B --device tpu:0 --port 8000
 

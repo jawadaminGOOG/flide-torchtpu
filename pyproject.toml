@@ -8,25 +8,45 @@ version = "0.1.0"
 description = "Out-of-tree TorchTPU backend plugin for OmniJev/Flide System-One decision inference"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+    { name = "flide-torchtpu Contributors" },
+]
+keywords = ["tpu", "torchtpu", "pytorch", "flide", "inference", "jax", "pallas"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
+    "flide==0.1.22",
     "numpy>=1.24",
-    "torch>=2.5",
-    "transformers>=4.48",
+    "torch>=2.12,<2.15",
+    "torch-tpu>=0.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "libtpu>=0.0.50; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "jax>=0.4.35",
+    "jaxlib>=0.4.35",
+    "transformers>=5.0",
     "safetensors>=0.4",
     "uvicorn>=0.30",
 ]
 
+[project.urls]
+Homepage = "https://github.com/jawadaminGOOG/flide-torchtpu"
+Repository = "https://github.com/jawadaminGOOG/flide-torchtpu"
+Issues = "https://github.com/jawadaminGOOG/flide-torchtpu/issues"
+
 [project.optional-dependencies]
-flide = [
-    "flide==0.1.22",
-]
-tpu = [
-    "jax>=0.4.35",
-]
 dev = [
     "pytest>=8.0",
-    "jax>=0.4.35",
+    "build>=1.2",
+    "twine>=5.0",
 ]
 
 [project.scripts]
@@ -40,3 +60,18 @@ tpu = "flide_torchtpu.device:launch_tpu_tp"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# Default PyPI serves Linux x86_64 torch wheels built with CUDA, which pulls
+# gigabytes of unnecessary nvidia-* packages onto TPU hosts. Route torch to
+# the official PyTorch CPU wheel index while resolving torch-tpu, libtpu, jax,
+# and flide from PyPI (mirroring vllm-torchtpu).
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
