@@ -1,29 +1,38 @@
-"""`flide-tpu` CLI: runs unmodified `OmniJev/Flide 0.1.22` cleanly on TorchTPU.
+"""`flide-tpu` CLI: runs `OmniJev/Flide` cleanly on TorchTPU.
 
-Installs minimal, non-invasive in-memory runtime guards for the 4 CUDA-only lines in
-unmodified `flide==0.1.22` (never modifying installed package files on disk):
-  1. `flide.runtime.online.Batcher._loop` (`online.py:280` unguarded `torch.cuda.set_device`)
-  2. `flide.runtime.pack.pack` (`pack.py:108` -> `flide.kernels.attention.runs` top-level `import triton`)
-  3. `flide.runtime.tp.launch` (`tp.py:196` hardcoded NCCL -> routes TPU devices to `launch_tpu_tp`)
-  4. Registers `Qwen35Tpu` into `flide.backbones` for `qwen3_5` / `qwen3_5_text`.
+Registers `Qwen35Tpu`, applies TPU graph/warmup overrides, supports `TPxDP` distributed
+serving via `serve-dist`, and gates legacy `flide==0.1.22` CUDA/Triton runtime shims
+behind feature detection so `flide>=0.2` runs without CUDA monkeypatches.
 """
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import logging
 import os
 import pickle
+import select
 import socket
 import struct
 import sys
 import threading
 import time
+import traceback
 import types
+from typing import Any
 
 import numpy as np
 
+from . import is_tpu_backend_enabled
 from .backbones.qwen35 import Qwen35Tpu
-from .device import is_tpu_device, launch_tpu_tp, resolve_device, synchronize
+from .device import (
+    ensure_tpu_imported,
+    import_flide_pack,
+    is_tpu_device,
+    launch_tpu_tp,
+    resolve_device,
+    synchronize,
+)
 
 log = logging.getLogger("flide_torchtpu.cli")
 
@@ -42,25 +51,38 @@ def _pure_numpy_runs(ranges: np.ndarray, by_row: bool = False) -> int:
     return int(1 + np.sum(key[1:] != key[:-1]))
 
 
+def _flide_has_native_env() -> bool:
+    """True when installed Flide exposes device-agnostic `flide.runtime.env.synchronize`."""
+    try:
+        from flide.runtime import env as flide_env
+    except Exception:
+        return False
+    return hasattr(flide_env, "synchronize")
+
+
 def install_flide_tpu_shims() -> None:
-    """Install in-memory runtime guards so unmodified `flide==0.1.22` runs on TPU devices."""
+    """Register TPU backbone/graph overrides and legacy `flide==0.1.22` CUDA guards when needed."""
     global _SHIMS_INSTALLED
     if _SHIMS_INSTALLED:
         return
     _SHIMS_INSTALLED = True
 
     os.environ.setdefault("FLIDE_BACKEND", "tpu")
+    if is_tpu_backend_enabled():
+        ensure_tpu_imported()
+    legacy_flide = not _flide_has_native_env()
 
-    # 1. Provide pure-NumPy `flide.kernels.attention.runs` if Triton is absent
-    try:
-        import triton  # noqa: F401
-    except Exception:
-        if "flide.kernels.attention" not in sys.modules:
-            stub = types.ModuleType("flide.kernels.attention")
-            stub.runs = _pure_numpy_runs  # type: ignore[attr-defined]
-            sys.modules["flide.kernels.attention"] = stub
+    # 1. Legacy 0.1.22 shim: pure-NumPy `flide.kernels.attention.runs` if Triton is absent
+    if legacy_flide:
+        try:
+            import triton  # noqa: F401
+        except Exception:
+            if "flide.kernels.attention" not in sys.modules:
+                stub = types.ModuleType("flide.kernels.attention")
+                stub.runs = _pure_numpy_runs  # type: ignore[attr-defined]
+                sys.modules["flide.kernels.attention"] = stub
 
-    # 2. Register Qwen35Tpu in flide.backbones
+    # 2. Register Qwen35Tpu in flide.backbones (all Flide versions)
     try:
         from flide import backbones
         backbones.register(Qwen35Tpu)
@@ -68,103 +90,123 @@ def install_flide_tpu_shims() -> None:
         log.debug("flide.backbones not importable: %s", exc)
         return
 
-    # 3. Guard `torch.cuda.set_device` inside Batcher._loop (online.py:280)
+    # 3. Legacy 0.1.22 shim: guard `torch.cuda.set_device` inside Batcher._loop
+    if legacy_flide:
+        try:
+            import torch
+            from flide.runtime import online
+
+            _orig_set_device = torch.cuda.set_device
+
+            def _safe_set_device(device):
+                if is_tpu_device(device):
+                    return
+                if torch.cuda.is_available():
+                    _orig_set_device(device)
+
+            if not getattr(torch.cuda.set_device, "_flide_tpu_guarded", False):
+                _safe_set_device._flide_tpu_guarded = True  # type: ignore[attr-defined]
+                torch.cuda.set_device = _safe_set_device  # type: ignore[assignment]
+            _ = online
+        except Exception as exc:
+            log.debug("online shim skipped: %s", exc)
+
+    # 4. Legacy 0.1.22 shim: route `flide.runtime.tp.launch` to `launch_tpu_tp` when device is TPU
+    if legacy_flide:
+        try:
+            from flide.runtime import tp as flide_tp
+
+            if not getattr(flide_tp.launch, "_flide_tpu_guarded", False):
+                _orig_launch = flide_tp.launch
+
+                def _dispatch_launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict):
+                    if is_tpu_device(device):
+                        return launch_tpu_tp(model_type, model_dir, device, dtype, size, options)
+                    return _orig_launch(model_type, model_dir, device, dtype, size, options)
+
+                _dispatch_launch._flide_tpu_guarded = True  # type: ignore[attr-defined]
+                flide_tp.launch = _dispatch_launch  # type: ignore[assignment]
+        except Exception as exc:
+            log.debug("tp shim skipped: %s", exc)
+
+    # 5. TPU graph policy (all Flide versions): disable eager_tokens cutoff & packed-eager warmup on TPU
     try:
         import torch
-        from flide.runtime import online
-
-        _orig_set_device = torch.cuda.set_device
-
-        def _safe_set_device(device):
-            if is_tpu_device(device):
-                return
-            if torch.cuda.is_available():
-                _orig_set_device(device)
-
-        if not getattr(torch.cuda.set_device, "_flide_tpu_guarded", False):
-            _safe_set_device._flide_tpu_guarded = True  # type: ignore[attr-defined]
-            torch.cuda.set_device = _safe_set_device  # type: ignore[assignment]
-        _ = online
-    except Exception as exc:
-        log.debug("online shim skipped: %s", exc)
-
-    # 4. Route `flide.runtime.tp.launch` to `launch_tpu_tp` when device is TPU
-    try:
-        from flide.runtime import tp as flide_tp
-
-        _orig_launch = flide_tp.launch
-
-        def _dispatch_launch(model_type: str, model_dir: str, device: str, dtype: str, size: int, options: dict):
-            if is_tpu_device(device):
-                return launch_tpu_tp(model_type, model_dir, device, dtype, size, options)
-            return _orig_launch(model_type, model_dir, device, dtype, size, options)
-
-        flide_tp.launch = _dispatch_launch  # type: ignore[assignment]
-    except Exception as exc:
-        log.debug("tp shim skipped: %s", exc)
-
-    # 5. Disable CUDA-specific eager_tokens cutoff on TPU (compiled flat graphs always beat eager on XLA)
-    try:
         from flide.runtime import engine as flide_engine
 
-        _orig_eager = flide_engine.eager_tokens
+        if not getattr(flide_engine.eager_tokens, "_flide_tpu_guarded", False):
+            _orig_eager = flide_engine.eager_tokens
 
-        def _tpu_eager_tokens(model_type: str, backbone):
-            if is_tpu_device(getattr(backbone, "device", "")):
-                return None
-            return _orig_eager(model_type, backbone)
+            def _tpu_eager_tokens(model_type: str, backbone, *args, **kwargs):
+                if is_tpu_device(getattr(backbone, "device", "")):
+                    return None
+                return _orig_eager(model_type, backbone, *args, **kwargs)
 
-        flide_engine.eager_tokens = _tpu_eager_tokens  # type: ignore[assignment]
+            _tpu_eager_tokens._flide_tpu_guarded = True  # type: ignore[attr-defined]
+            flide_engine.eager_tokens = _tpu_eager_tokens  # type: ignore[assignment]
 
-        _orig_warmup = flide_engine.Engine.warmup
+        if not getattr(flide_engine.Engine.warmup, "_flide_tpu_guarded", False):
+            _orig_warmup = flide_engine.Engine.warmup
 
-        def _tpu_warmup(self):
-            if is_tpu_device(getattr(self.backbone, "device", "")):
-                log.info("skipping CUDA packed-eager warmup on TPU (static flat graphs compiled)")
-                return
-            return _orig_warmup(self)
+            def _tpu_warmup(self, *args, **kwargs):
+                if is_tpu_device(getattr(self.backbone, "device", "")):
+                    log.info("skipping CUDA packed-eager warmup on TPU (static flat graphs compiled)")
+                    return
+                return _orig_warmup(self, *args, **kwargs)
 
-        flide_engine.Engine.warmup = _tpu_warmup  # type: ignore[method-assign]
+            _tpu_warmup._flide_tpu_guarded = True  # type: ignore[attr-defined]
+            flide_engine.Engine.warmup = _tpu_warmup  # type: ignore[method-assign]
 
-        _orig_host = flide_engine.Engine._host
+        # Legacy 0.1.22 shim: host transfer without CUDA pinned memory
+        if legacy_flide and not getattr(flide_engine.Engine._host, "_flide_tpu_guarded", False):
+            _orig_host = flide_engine.Engine._host
 
-        def _safe_host(self, y, head):
-            if is_tpu_device(getattr(self.backbone, "device", "")) or not torch.cuda.is_available():
-                if self._kept(head):
-                    return _orig_host(self, y, head)
-                synchronize(self.backbone.device)
-                return y.float().to("cpu", non_blocking=False)
-            return _orig_host(self, y, head)
+            def _safe_host(self, y, head):
+                if is_tpu_device(getattr(self.backbone, "device", "")) or not torch.cuda.is_available():
+                    if self._kept(head):
+                        return _orig_host(self, y, head)
+                    synchronize(self.backbone.device)
+                    return y.float().to("cpu", non_blocking=False)
+                return _orig_host(self, y, head)
 
-        flide_engine.Engine._host = _safe_host  # type: ignore[method-assign]
+            _safe_host._flide_tpu_guarded = True  # type: ignore[attr-defined]
+            flide_engine.Engine._host = _safe_host  # type: ignore[method-assign]
     except Exception as exc:
         log.debug("eager_tokens shim skipped: %s", exc)
 
-    # 6. Guard `torch.cuda.synchronize()` inside Engine.run_plans warmup (engine.py:531)
-    try:
-        import torch
-        _orig_sync = torch.cuda.synchronize
+    # 6. Legacy 0.1.22 shim: guard `torch.cuda.synchronize()` inside Engine.run_plans warmup
+    if legacy_flide:
+        try:
+            import torch
+            _orig_sync = torch.cuda.synchronize
 
-        def _safe_sync(device=None):
-            if device is not None and is_tpu_device(device):
-                synchronize(device)
-                return
-            if torch.cuda.is_available():
-                _orig_sync(device)
-            else:
-                synchronize()
+            def _safe_sync(device=None):
+                if device is not None and is_tpu_device(device):
+                    synchronize(device)
+                    return
+                if torch.cuda.is_available():
+                    _orig_sync(device)
+                else:
+                    synchronize()
 
-        if not getattr(torch.cuda.synchronize, "_flide_tpu_guarded", False):
-            _safe_sync._flide_tpu_guarded = True  # type: ignore[attr-defined]
-            torch.cuda.synchronize = _safe_sync  # type: ignore[assignment]
-    except Exception as exc:
-        log.debug("sync shim skipped: %s", exc)
+            if not getattr(torch.cuda.synchronize, "_flide_tpu_guarded", False):
+                _safe_sync._flide_tpu_guarded = True  # type: ignore[attr-defined]
+                torch.cuda.synchronize = _safe_sync  # type: ignore[assignment]
+        except Exception as exc:
+            log.debug("sync shim skipped: %s", exc)
 
 
 class _TcpLink:
     """Loopback TCP lockstep broadcaster for `torch.distributed.run` TPU TP ranks."""
 
-    def __init__(self, rank: int, size: int, coord_port: int):
+    def __init__(
+        self,
+        rank: int,
+        size: int,
+        coord_port: int,
+        *,
+        connect_timeout: float = 30.0,
+    ):
         self.rank = rank
         self.size = size
         self.lock = threading.RLock()
@@ -172,24 +214,49 @@ class _TcpLink:
         self.sock: socket.socket | None = None
         if rank == 0:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", coord_port))
-            srv.listen(size)
-            for _ in range(size - 1):
-                c, _ = srv.accept()
-                c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                self.conns.append(c)
-            srv.close()
+            try:
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", coord_port))
+                srv.listen(size)
+                deadline = time.monotonic() + connect_timeout
+                for _ in range(size - 1):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"TPU TP coordinator timed out waiting for workers on 127.0.0.1:{coord_port}"
+                        )
+                    srv.settimeout(remaining)
+                    try:
+                        c, _ = srv.accept()
+                    except socket.timeout as exc:
+                        raise TimeoutError(
+                            f"TPU TP coordinator timed out waiting for workers on 127.0.0.1:{coord_port}"
+                        ) from exc
+                    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.conns.append(c)
+            except BaseException:
+                for c in self.conns:
+                    c.close()
+                self.conns.clear()
+                raise
+            finally:
+                srv.close()
         else:
-            for _ in range(120):
+            deadline = time.monotonic() + connect_timeout
+            while True:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 try:
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    s.settimeout(max(0.1, min(2.0, deadline - time.monotonic())))
                     s.connect(("127.0.0.1", coord_port))
+                    s.settimeout(None)
                     self.sock = s
                     break
                 except OSError:
-                    time.sleep(0.25)
+                    s.close()
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
             if self.sock is None:
                 raise RuntimeError(f"TPU TP rank {rank} failed to connect to coordinator on 127.0.0.1:{coord_port}")
 
@@ -208,6 +275,11 @@ class _TcpLink:
             buf.extend(chunk)
         return bytes(buf)
 
+    @classmethod
+    def _recv_obj(cls, sock: socket.socket):
+        n = struct.unpack("!Q", cls._recv_exact(sock, 8))[0]
+        return pickle.loads(cls._recv_exact(sock, n))
+
     def send(self, target: str, name: str, args: tuple, kwargs: dict) -> None:
         payload = (target, name, args, kwargs)
         for c in self.conns:
@@ -215,8 +287,44 @@ class _TcpLink:
 
     def recv(self):
         assert self.sock is not None
-        n = struct.unpack("!Q", self._recv_exact(self.sock, 8))[0]
-        return pickle.loads(self._recv_exact(self.sock, n))
+        return self._recv_obj(self.sock)
+
+    def send_ready(self) -> None:
+        assert self.sock is not None
+        self._send_obj(self.sock, "ready")
+
+    def send_error(self, tb: str) -> None:
+        if self.sock is None:
+            return
+        try:
+            self._send_obj(self.sock, ("error", tb))
+        except OSError:
+            pass
+
+    def wait_ready(self, timeout: float | None = 600.0) -> None:
+        pending = list(self.conns)
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while pending:
+            remaining = None if deadline is None else (deadline - time.monotonic())
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for {len(pending)} TPU TP worker(s) to become ready")
+            ready, _, _ = select.select(pending, [], [], remaining)
+            if not ready:
+                raise TimeoutError(f"Timed out waiting for {len(pending)} TPU TP worker(s) to become ready")
+            for c in ready:
+                c.settimeout(None if deadline is None else max(0.1, deadline - time.monotonic()))
+                try:
+                    msg = self._recv_obj(c)
+                except EOFError as exc:
+                    raise RuntimeError("TPU TP worker exited before ready") from exc
+                finally:
+                    c.settimeout(None)
+                if msg == "ready":
+                    pending.remove(c)
+                elif isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "error":
+                    raise RuntimeError(f"TPU TP worker failed to start:\n{msg[1]}")
+                else:
+                    raise RuntimeError(f"Unexpected TPU TP worker handshake: {msg!r}")
 
     def close(self) -> None:
         for c in self.conns:
@@ -225,12 +333,105 @@ class _TcpLink:
             except OSError:
                 pass
             c.close()
+        self.conns.clear()
         if self.sock is not None:
             self.sock.close()
+            self.sock = None
+
+
+@dataclass(frozen=True)
+class TpDpLayout:
+    """Rank partitioning and port assignment for a `TP x DP` distributed serving job."""
+
+    rank: int
+    world_size: int
+    tp_size: int
+    dp_size: int
+    dp_idx: int
+    local_rank: int
+    http_port: int
+    coord_port: int | None
+    replica_ranks: tuple[int, ...]
+    tp_groups: tuple[tuple[int, ...], ...]
+
+    @property
+    def local_tp_rank(self) -> int:
+        return self.local_rank
+
+
+def compute_tp_dp_layout(
+    world_size: int,
+    tp_size: int,
+    *,
+    global_rank: int = 0,
+    base_port: int = 8008,
+    coord_port_base: int | None = None,
+) -> TpDpLayout:
+    """Validate and compute `TP x DP` rank mapping, disjoint TP groups, and per-replica ports."""
+    if tp_size < 1:
+        raise ValueError(f"--tp must be >= 1, got {tp_size}")
+    if world_size < 1:
+        raise ValueError(f"WORLD_SIZE must be >= 1, got {world_size}")
+    if not (0 <= global_rank < world_size):
+        raise ValueError(f"RANK ({global_rank}) out of range for WORLD_SIZE ({world_size})")
+    if world_size % tp_size != 0:
+        raise ValueError(f"WORLD_SIZE ({world_size}) must be divisible by --tp ({tp_size})")
+
+    dp_size = world_size // tp_size
+    http_start, http_end = base_port, base_port + dp_size - 1
+    if not (1 <= http_start and http_end <= 65535):
+        raise ValueError(f"HTTP port range {http_start}..{http_end} out of valid range 1..65535")
+
+    if tp_size > 1:
+        c_base = (base_port + 1000) if coord_port_base is None else coord_port_base
+        c_start, c_end = c_base, c_base + dp_size - 1
+        if not (1 <= c_start and c_end <= 65535):
+            raise ValueError(f"Coordinator port range {c_start}..{c_end} out of valid range 1..65535")
+        if http_start <= c_end and c_start <= http_end:
+            raise ValueError(
+                f"HTTP port range {http_start}..{http_end} overlaps coordinator port range {c_start}..{c_end}"
+            )
+    else:
+        c_base = None
+
+    dp_idx = global_rank // tp_size
+    local_rank = global_rank % tp_size
+    http_port = base_port + dp_idx
+    coord_port = (c_base + dp_idx) if c_base is not None else None
+    tp_groups = tuple(
+        tuple(range(d * tp_size, (d + 1) * tp_size))
+        for d in range(dp_size)
+    )
+    return TpDpLayout(
+        rank=global_rank,
+        world_size=world_size,
+        tp_size=tp_size,
+        dp_size=dp_size,
+        dp_idx=dp_idx,
+        local_rank=local_rank,
+        http_port=http_port,
+        coord_port=coord_port,
+        replica_ranks=tp_groups[dp_idx],
+        tp_groups=tp_groups,
+    )
+
+
+def _init_tp_subgroups(layout: TpDpLayout) -> Any:
+    """Create disjoint TP process groups for `TP > 1` with `DP > 1`; return this rank's group.
+
+    All ranks call `dist.new_group(...)` in identical replica order to prevent collective hangs.
+    Returns `None` when `tp_size == 1` or `dp_size == 1` (global WORLD is already the TP group).
+    """
+    if layout.tp_size <= 1 or layout.dp_size <= 1:
+        return None
+    import torch.distributed as dist
+
+    groups = [dist.new_group(ranks=list(ranks)) for ranks in layout.tp_groups]
+    return groups[layout.dp_idx]
 
 
 def _serve_dist(argv: list[str]) -> None:
-    """Serve Flide on TorchTPU under `torch.distributed.run` (supports TP=1 DP=8 and TP=2/4)."""
+    """Serve Flide on TorchTPU under `torch.distributed.run` (supports `TP=1 DP=N`, `TP=N DP=1`, and `TPxDP`)."""
     import torch
     import torch.distributed as dist
     import uvicorn
@@ -241,9 +442,10 @@ def _serve_dist(argv: list[str]) -> None:
     from flide.runtime.engine import Engine, model_config, resolve_model
     from flide.runtime.offline import parse_kv
     from flide.runtime.online import Batcher
-    from flide.runtime.pack import pack
 
     from .device import TpuTPBackbone
+
+    pack = import_flide_pack()
 
     ap = argparse.ArgumentParser(prog="flide-tpu serve-dist")
     ap.add_argument("--model", required=True)
@@ -264,39 +466,66 @@ def _serve_dist(argv: list[str]) -> None:
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s r{rank} %(name)s %(levelname)s %(message)s")
+
+    tp_size = int(args.tp)
+    if tp_size > 1 and (tp_size > local_world_size or local_world_size % tp_size != 0):
+        raise SystemExit(
+            f"--tp ({tp_size}) incompatible with LOCAL_WORLD_SIZE ({local_world_size}); "
+            "each TP group must reside on a single host for loopback coordination"
+        )
+    try:
+        layout = compute_tp_dp_layout(world_size, tp_size, global_rank=rank, base_port=args.base_port)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     dev = resolve_device(args.device)
     if world_size > 1:
         dist.init_process_group(backend=os.environ.get("FLIDE_TPU_DIST_BACKEND", "tpu_dist"))
 
-    tp_size = int(args.tp)
-    if tp_size > 1:
-        if world_size != tp_size:
-            raise SystemExit(f"Expected WORLD_SIZE == --tp ({tp_size}), got {world_size}")
-        http_port = args.base_port
-        link = _TcpLink(rank, tp_size, args.base_port + 1000)
-    else:
-        http_port = args.base_port + rank
-        link = None
+    link: _TcpLink | None = None
+    flide_tp_mod = None
+    orig_tp_launch = None
+    try:
+        tp_group = _init_tp_subgroups(layout)
+        if tp_size > 1:
+            assert layout.coord_port is not None
+            link = _TcpLink(layout.local_rank, tp_size, layout.coord_port)
 
-    model_dir = resolve_model(args.model)
-    cfg = model_config(model_dir)
-    family = formats.detect(model_dir, cfg, args.format)
-    fmt_opts = _family_options(family, parse_kv(args.format_arg))
-    bb_opts = {"cuda_graphs": not args.no_compile, "quantize": args.quantize}
+        model_dir = resolve_model(args.model)
+        cfg = model_config(model_dir)
+        family = formats.detect(model_dir, cfg, args.format)
+        fmt_opts = _family_options(family, parse_kv(args.format_arg))
+        bb_opts = {"cuda_graphs": not args.no_compile, "quantize": args.quantize}
 
-    if tp_size > 1 and rank > 0:
-        assert link is not None
-        bb = backbones.get(cfg.model_type).load(
-            model_dir, device=str(dev), dtype=args.dtype, tp=(rank, tp_size), **bb_opts
-        )
-        objs = {"bb": bb}
-        log.info("TPU TP rank %d ready, entering lockstep worker loop", rank)
-        try:
+        if tp_size > 1 and layout.local_rank > 0:
+            assert link is not None
+            try:
+                bb = backbones.get(cfg.model_type).load(
+                    model_dir,
+                    device=str(dev),
+                    dtype=args.dtype,
+                    tp=(layout.local_rank, tp_size),
+                    tp_group=tp_group,
+                    **bb_opts,
+                )
+            except Exception:
+                link.send_error(traceback.format_exc())
+                raise
+            link.send_ready()
+            objs = {"bb": bb}
+            log.info(
+                "TPU TP worker rank=%d (dp=%d/%d local_rank=%d/%d) ready, entering lockstep loop",
+                rank, layout.dp_idx, layout.dp_size, layout.local_rank, tp_size,
+            )
             with torch.inference_mode():
                 while True:
-                    msg = link.recv()
+                    try:
+                        msg = link.recv()
+                    except EOFError:
+                        log.info("TPU TP worker rank=%d exiting cleanly (coordinator closed)", rank)
+                        break
                     if msg is None:
                         break
                     target, name, m_args, m_kwargs = msg
@@ -306,45 +535,55 @@ def _serve_dist(argv: list[str]) -> None:
                         out = getattr(objs[target], name)(*m_args, **m_kwargs)
                         if name == "request_graphs":
                             objs["graphs"] = out
-        finally:
-            link.close()
-            if dist.is_initialized():
-                dist.destroy_process_group()
-        return
+            return
 
-    # Rank 0 (or every independent DP worker when tp_size == 1)
-    if tp_size > 1:
-        assert link is not None
-        from flide.runtime import tp as flide_tp
+        # Replica coordinator (local_rank == 0, or every independent DP worker when tp_size == 1)
+        if tp_size > 1:
+            assert link is not None
+            from flide.runtime import tp as flide_tp
 
-        def _attach_prelaunched(model_type, mdir, device_s, dtype_s, size_i, opts_d):
-            del size_i
-            local = backbones.get(model_type).load(
-                mdir, device=device_s, dtype=dtype_s, tp=(0, tp_size), **opts_d
-            )
-            return TpuTPBackbone(local, link)
+            flide_tp_mod = flide_tp
+            orig_tp_launch = flide_tp.launch
 
-        flide_tp.launch = _attach_prelaunched  # type: ignore[assignment]
-        bb_opts["tp"] = tp_size
+            def _attach_prelaunched(model_type, mdir, device_s, dtype_s, size_i, opts_d):
+                del size_i
+                opts = {k: v for k, v in opts_d.items() if k != "tp_group"}
+                local = backbones.get(model_type).load(
+                    mdir,
+                    device=device_s,
+                    dtype=dtype_s,
+                    tp=(0, tp_size),
+                    tp_group=tp_group,
+                    **opts,
+                )
+                link.wait_ready()
+                return TpuTPBackbone(local, link)
 
-    engine = Engine(
-        model_dir,
-        format=family.name,
-        device=str(dev),
-        dtype=args.dtype,
-        backbone_options=bb_opts,
-        capture=not args.no_compile,
-        **fmt_opts,
-    )
-    batcher = Batcher(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
-    freeze_heap()
-    name = args.name or default_name(args.model)
-    app = create_app(engine, model_name=name, batcher=batcher)
-    log.info("serving %s (%s) on http://%s:%d (rank=%d/%d tp=%d fp8=%s)",
-             name, family.name, args.host, http_port, rank, world_size, tp_size, args.quantize == "fp8")
-    try:
-        uvicorn.run(app, host=args.host, port=http_port, log_level="warning", access_log=False)
+            flide_tp.launch = _attach_prelaunched  # type: ignore[assignment]
+            bb_opts["tp"] = tp_size
+
+        engine = Engine(
+            model_dir,
+            format=family.name,
+            device=str(dev),
+            dtype=args.dtype,
+            backbone_options=bb_opts,
+            capture=not args.no_compile,
+            **fmt_opts,
+        )
+        batcher = Batcher(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
+        freeze_heap()
+        name = args.name or default_name(args.model)
+        app = create_app(engine, model_name=name, batcher=batcher)
+        log.info(
+            "serving %s (%s) on http://%s:%d (rank=%d/%d dp=%d/%d tp=%d fp8=%s)",
+            name, family.name, args.host, layout.http_port,
+            rank, world_size, layout.dp_idx, layout.dp_size, tp_size, args.quantize == "fp8",
+        )
+        uvicorn.run(app, host=args.host, port=layout.http_port, log_level="warning", access_log=False)
     finally:
+        if flide_tp_mod is not None and orig_tp_launch is not None:
+            flide_tp_mod.launch = orig_tp_launch
         if link is not None:
             link.close()
         if dist.is_initialized():

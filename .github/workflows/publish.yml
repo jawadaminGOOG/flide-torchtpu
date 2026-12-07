@@ -89,7 +89,7 @@ jobs:
             exit 1
           fi
 
-      - name: Install built wheel and run CPU unit tests
+      - name: Install built wheel and run CPU unit tests (latest flide)
         run: |
           uv venv /tmp/test-venv --python 3.12
           UV_TORCH_BACKEND=cpu uv pip install --python /tmp/test-venv/bin/python \
@@ -97,6 +97,15 @@ jobs:
             --index-strategy unsafe-best-match \
             dist/*.whl pytest
           /tmp/test-venv/bin/pytest tests -v
+
+      - name: Run CPU unit tests against legacy flide==0.1.22
+        run: |
+          uv venv /tmp/test-venv-legacy --python 3.12
+          UV_TORCH_BACKEND=cpu uv pip install --python /tmp/test-venv-legacy/bin/python \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            --index-strategy unsafe-best-match \
+            dist/*.whl "flide==0.1.22" pytest
+          /tmp/test-venv-legacy/bin/pytest tests -v
 
       - name: Upload built distributions
         uses: actions/upload-artifact@v4

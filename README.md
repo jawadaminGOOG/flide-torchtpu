@@ -13,11 +13,11 @@ Out-of-tree **TorchTPU** backend plugin for [OmniJev/Flide](https://github.com/O
   - **Standalone path:** Pure-JAX `jax.lax.while_loop` chunked GDN with exact `solve_triangular` (O(1) XLA compile time up to 20k+ tokens, zero hard dependency on `vllm_torchtpu`).
 - **Pallas Block-Sparse Fork Attention (`flide_torchtpu.kernels.fork_attention`):** Custom TPU Mosaic `pl.pallas_call` kernel (`256×512` GQA-shared tiles via `PrefetchScalarGridSpec`) with runtime-dynamic dual-span `(lo1, hi1, lo2, hi2)` SMEM block skipping (eliding HBM->VMEM DMA and compute on cross-request/padding tiles) plus a manual `jax.lax.scan` debug mode (`FLIDE_TPU_FORK_ATTN=scan`). Measured **9.53×** faster than scan at `T=8192` (`1.00 ms` vs `9.55 ms`, `89.1%` block skip) and **4.42×** faster at `T=20480` (`11.23 ms` vs `49.63 ms`) on Cloud TPU v7x.
 - **Row-Wise FP8 (`flide_torchtpu.kernels.fp8`, experimental):**[^fp8] Matches Flide's `float8_e4m3fn` per-output-row weight + dynamic per-token activation quantization (keeping GDN gate projections `in_proj_a`/`in_proj_b` in BF16), auto-dispatching to `vllm_torchtpu`'s `quantized_matmul` or standalone XLA FP8.
-- **Tensor & Data Parallelism (`flide-tpu serve-dist`):** Uses `torch.distributed` (`tpu_dist`) + rank-0 lockstep broadcast for `TP=2/4` and multi-worker replica pools (`DP=8` via `torch.distributed.run -m flide_torchtpu.cli serve-dist`).
+- **Tensor & Data Parallelism (`flide-tpu serve-dist`):** Uses `torch.distributed` (`tpu_dist`) with disjoint TP process groups + loopback TCP lockstep coordination for `TP=1..N`, `DP=1..M`, and hybrid `TP×DP` replica pools (e.g., `TP=2 × DP=4` on 8 TPU chips via `torch.distributed.run -m flide_torchtpu.cli serve-dist`).
 
-## Quick Start (`flide==0.1.22` via `flide-tpu` shim CLI)[^shim]
+## Quick Start (`flide>=0.1.22,<0.3`)[^shim]
 
-Install from PyPI on a Cloud TPU VM (Python 3.11+), mirroring [`vllm-torchtpu`](https://pypi.org/project/vllm-torchtpu/)'s PyTorch CPU wheel index so `torch` does not pull CUDA libraries onto TPU hosts:
+Install from PyPI on a Cloud TPU VM (Python 3.11+), mirroring [`vllm-torchtpu`](https://pypi.org/project/vllm-torchtpu/)'s PyTorch CPU wheel index so `torch` does not pull CUDA libraries onto TPU hosts. By default `flide-torchtpu 0.2.0` resolves `flide>=0.1.22,<0.3` (`0.2.3` latest, using Flide's native device-agnostic `flide.runtime.env` without CUDA monkeypatches) and retains automatic compatibility shims when `flide==0.1.22` is installed:
 
 ```bash
 # Using uv (recommended)
@@ -31,11 +31,11 @@ UV_TORCH_BACKEND=cpu uv pip install -e /path/to/flide-torchtpu
 ```
 
 ```bash
-# Single-replica serving on Cloud TPU v7x
+# Single-replica serving on Cloud TPU v7x / v6e
 flide-tpu serve --model OmniJev/OneJev1.6-4B --device tpu:0 --port 8000
 
-# Multi-replica DP=8 / TP=2 serving via torch.distributed.run
-python3 -m torch.distributed.run --nproc_per_node=2 \
+# Hybrid TP=2 x DP=4 serving on 8 TPU chips (exposes 4 HTTP replicas on ports 8008..8011)
+python3 -m torch.distributed.run --nproc_per_node=8 \
   -m flide_torchtpu.cli serve-dist \
   --model jaredpalmer/kev-27b --format drex --format-arg context=32768 \
   --device tpu --tp 2 --base-port 8008
@@ -65,4 +65,4 @@ Benchmarked end-to-end with [DecisionX](https://github.com/jawadaminGOOG/Decisio
 - `docs/RFC-001-flide-torchtpu.md`: Architecture RFC detailing multi-request flat batching, two-pass GDN forking, and Pallas block-sparse fork attention.
 - `upstream_pr/ISSUE_RFC.md`: Upstream issue proposal (formatted for `OmniJev/Flide`'s issue-first policy).
 - `upstream_pr/PR_DESCRIPTION.md`: Two single-change PR descriptions matching `OmniJev/Flide/.github/pull_request_template.md`.
-- `upstream_pr/01_runtime_cuda_guards.patch` & `upstream_pr/02_flide_tp_entrypoint.patch`: Split patches rebased on `OmniJev/Flide` `main` (`v0.2.1`, `86e372f`) with CPU tests (`flide/runtime/ranges.py`, `engine.py`, `tp.py`).
+- `upstream_pr/01_runtime_cuda_guards.patch` & `upstream_pr/02_flide_tp_entrypoint.patch`: Original split seam patches against `OmniJev/Flide` `v0.2.1` (`86e372f`). Starting with `flide>=0.2.2` (`0.2.3`), Flide natively provides `flide.runtime.env` and `flide.tp` entry-point dispatch, so `flide-torchtpu 0.2.0` auto-detects `flide.runtime.env.synchronize` and skips all legacy `0.1.22` CUDA/Triton patches while keeping TPU graph/warmup overrides active.

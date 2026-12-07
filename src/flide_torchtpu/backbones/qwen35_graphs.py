@@ -267,7 +267,11 @@ class TpuRequestGraphs:
         self.capture_flat(log_fn=log_fn, max_tokens=max_tokens)
 
     @torch.inference_mode()
-    def run_flat(self, reqs: list) -> torch.Tensor | None:
+    def run_flat(self, reqs: list, media: Any = None) -> torch.Tensor | None:
+        if media is not None and not (
+            isinstance(media, (list, tuple)) and all(m is None for m in media)
+        ):
+            return None
         T = self.flat_shape(reqs)
         if T is None:
             return None

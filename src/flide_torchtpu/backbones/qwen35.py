@@ -5,6 +5,7 @@ Supports both `jaredpalmer/kev-27b` (`qwen3_5_text` / `qwen3_5`) and `OmniJev/On
 """
 from __future__ import annotations
 
+import gc
 import logging
 from typing import Any, ClassVar
 
@@ -38,13 +39,14 @@ except Exception:  # Allows standalone unit tests when flide is not installed
 class TpuRowParallel:
     """Column-sharded linear projection followed by sum `all_reduce` across TP ranks."""
 
-    def __init__(self, w: Any):
+    def __init__(self, w: Any, tp_group: Any = None):
         self.w = w
         self.shape = w.shape
+        self.tp_group = tp_group
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         y = mm(x, self.w)
-        return dist_all_reduce(y)
+        return dist_all_reduce(y, group=self.tp_group)
 
 
 class _Headless(torch.nn.Module):
@@ -56,10 +58,47 @@ class _Headless(torch.nn.Module):
         return None
 
 
-def _merge_linears(mods: list[torch.nn.Linear]) -> torch.Tensor | None:
+def _release_linear_weights(mods: list[torch.nn.Linear]) -> None:
+    """Replace source linear weights with zero-byte meta placeholders preserving shape and dtype."""
+    for m in mods:
+        if not m.weight.is_meta:
+            m.weight = torch.nn.Parameter(
+                torch.empty(m.weight.shape, dtype=m.weight.dtype, device="meta"),
+                requires_grad=False,
+            )
+
+
+def _merge_linears(mods: list[torch.nn.Linear], *, release: bool = True) -> torch.Tensor:
     if any(m.weight.is_meta for m in mods):
+        raise ValueError("Cannot merge already-released meta linear weights")
+    merged = torch.cat([m.weight.data for m in mods], dim=0).contiguous()
+    if release:
+        _release_linear_weights(mods)
+    return merged
+
+
+def _normalize_tp(
+    tp: tuple[int, int] | None,
+    tp_rank: int | None,
+    tp_size: int | None,
+) -> tuple[int, int] | None:
+    if tp is None and tp_size is None:
+        if tp_rank is not None:
+            raise ValueError(f"tp_rank={tp_rank} provided without tp_size or tp")
         return None
-    return torch.cat([m.weight.data for m in mods], dim=0).contiguous()
+    if tp is None:
+        assert tp_size is not None
+        if tp_size < 1:
+            raise ValueError(f"tp_size must be >= 1, got {tp_size}")
+        if tp_size > 1 and tp_rank is None:
+            raise ValueError(f"tp_rank is required when tp_size={tp_size} > 1")
+        tp = (0 if tp_rank is None else tp_rank, tp_size)
+    rank, size = int(tp[0]), int(tp[1])
+    if size < 1:
+        raise ValueError(f"tp_size must be >= 1, got {size}")
+    if not (0 <= rank < size):
+        raise ValueError(f"tp_rank ({rank}) must satisfy 0 <= tp_rank < tp_size ({size})")
+    return (rank, size) if size > 1 else None
 
 
 class Qwen35Tpu(_FlideBackbone):
@@ -68,7 +107,7 @@ class Qwen35Tpu(_FlideBackbone):
     model_types: ClassVar[tuple[str, ...]] = ("qwen3_5", "qwen3_5_text")
     block_attention: ClassVar[bool] = True
     prefix_attention: ClassVar[bool] = True
-    session_states: ClassVar[bool] = False  # Deferred to Wave 2.1 / Wave 3
+    session_states: ClassVar[bool] = False
     midloop = None
 
     @classmethod
@@ -80,11 +119,16 @@ class Qwen35Tpu(_FlideBackbone):
         vision: bool | None = None,
         quantize: str | None = None,
         tp: tuple[int, int] | None = None,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
+        tp_group: Any = None,
         cuda_graphs: bool = True,
         **options,
     ) -> "Qwen35Tpu":
         import transformers
         from transformers.initialization import no_init_weights
+
+        tp = _normalize_tp(tp, tp_rank, tp_size)
 
         dev = resolve_device(device)
         torch_dtype = getattr(torch, dtype)
@@ -99,7 +143,7 @@ class Qwen35Tpu(_FlideBackbone):
             cfg = config
             key_map, skip = [], ("mtp.", "visual.", "model.visual.")
         else:
-            # Always load text decoder for v1 (skip vision tower to save HBM on TPU)
+            # Load text decoder only (skip vision tower to save HBM on TPU)
             arch = getattr(transformers, "Qwen3_5ForCausalLM")
             cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
             key_map = [(r"^model\.language_model\.", "model.")]
@@ -117,7 +161,7 @@ class Qwen35Tpu(_FlideBackbone):
         layer_types = list(text_cfg.layer_types)
 
         if quantize not in (None, "fp8"):
-            raise ValueError(f"flide-torchtpu v1 supports quantize=None or 'fp8', got {quantize!r}")
+            raise ValueError(f"flide-torchtpu supports quantize=None or 'fp8', got {quantize!r}")
 
         fp8_store, _ = load_qwen35_weights(
             model,
@@ -142,6 +186,7 @@ class Qwen35Tpu(_FlideBackbone):
             quantize=quantize,
             fp8_store=(fp8_store, names) if fp8_store else None,
             tp=tp,
+            tp_group=tp_group,
             **options,
         )
 
@@ -155,6 +200,9 @@ class Qwen35Tpu(_FlideBackbone):
         quantize: str | None = None,
         fp8_store: tuple[dict, dict] | None = None,
         tp: tuple[int, int] | None = None,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
+        tp_group: Any = None,
         **_,
     ):
         self.causal_lm = causal_lm
@@ -170,7 +218,8 @@ class Qwen35Tpu(_FlideBackbone):
         self.device = device or p0.device
         self.dtype = dtype or p0.dtype
         self.compile_graphs = compile_graphs
-        self.tp = tp if tp is not None and tp[1] > 1 else None
+        self.tp = _normalize_tp(tp, tp_rank, tp_size)
+        self.tp_group = tp_group if self.tp is not None else None
         self.fp8 = False
         self._graphs = None
 
@@ -187,21 +236,25 @@ class Qwen35Tpu(_FlideBackbone):
 
         def _get_fp8(mods: list[torch.nn.Linear], tail_mods: list[torch.nn.Linear] | None = None) -> TpuFp8Weight:
             qs, ss = zip(*(store.pop(names[id(m)] + ".weight") for m in mods))
+            _release_linear_weights(mods)
             tail = torch.cat([m.weight.data for m in tail_mods], dim=0) if tail_mods else None
+            if tail_mods:
+                _release_linear_weights(tail_mods)
             return TpuFp8Weight(torch.cat(qs, dim=0), torch.cat(ss, dim=0), tail, self.dtype)
 
         for i, layer in enumerate(self.layers):
             mlp = layer.mlp
+            inter = mlp.gate_proj.weight.shape[0]
             if fp8_store is not None:
                 w: dict[str, Any] = {
                     "gate_up": _get_fp8([mlp.gate_proj, mlp.up_proj]),
-                    "inter": mlp.gate_proj.weight.shape[0],
+                    "inter": inter,
                     "down": _get_fp8([mlp.down_proj]),
                 }
             else:
                 w = {
                     "gate_up": _merge_linears([mlp.gate_proj, mlp.up_proj]),
-                    "inter": mlp.gate_proj.weight.shape[0],
+                    "inter": inter,
                     "down": mlp.down_proj.weight.data,
                 }
 
@@ -227,13 +280,14 @@ class Qwen35Tpu(_FlideBackbone):
             else:
                 m = layer.self_attn
                 hd = m.head_dim
+                heads = (m.q_proj.weight.shape[0] // (2 * hd), m.k_proj.weight.shape[0] // hd, hd)
                 if fp8_store is not None:
                     w["qkv"] = _get_fp8([m.q_proj, m.k_proj, m.v_proj])
                     w["o"] = _get_fp8([m.o_proj])
                 else:
                     w["qkv"] = _merge_linears([m.q_proj, m.k_proj, m.v_proj])
                     w["o"] = m.o_proj.weight.data
-                w["heads"] = (m.q_proj.weight.shape[0] // (2 * hd), m.k_proj.weight.shape[0] // hd, hd)
+                w["heads"] = heads
                 w["scaling"] = float(getattr(m, "scaling", hd ** -0.5))
                 if is_tpu_device(self.device):
                     nh, nkv, hd = w["heads"]
@@ -244,16 +298,22 @@ class Qwen35Tpu(_FlideBackbone):
                     if key in w and isinstance(w[key], torch.Tensor):
                         tail = 2 * layer.linear_attn.num_v_heads if key == "in" else 0
                         w[key] = TpuFp8Weight.from_weight(w[key], tail_rows=tail)
+                _release_linear_weights([mlp.down_proj])
+                if self.layer_types[i] == "linear_attention":
+                    _release_linear_weights([layer.linear_attn.out_proj])
+                else:
+                    _release_linear_weights([layer.self_attn.o_proj])
 
             if self.tp is not None:
                 for key in ("down", "out", "o"):
                     if key in w:
-                        w[key] = TpuRowParallel(w[key])
+                        w[key] = TpuRowParallel(w[key], tp_group=self.tp_group)
 
             self._w.append(w)
 
         if quantize == "fp8" or fp8_store is not None:
             self.fp8 = True
+        gc.collect()
 
     def output_head(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         head = self.causal_lm.get_output_embeddings()

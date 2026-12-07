@@ -66,12 +66,24 @@ def configure_dynamo_for_tpu(cache_limit: int = 64) -> None:
         log.debug("could not configure torch._dynamo cache limits: %s", exc)
 
 
-def dist_all_reduce(x: torch.Tensor) -> torch.Tensor:
-    """In-place sum all-reduce across active TP group (no-op when world_size == 1)."""
+def dist_all_reduce(x: torch.Tensor, group: Any = None) -> torch.Tensor:
+    """In-place sum all-reduce across active TP group (no-op when group size == 1)."""
     import torch.distributed as dist
-    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-        dist.all_reduce(x, op=dist.ReduceOp.SUM)
+    if not (dist.is_available() and dist.is_initialized()):
+        return x
+    world_size = dist.get_world_size(group) if group is not None else dist.get_world_size()
+    if world_size > 1:
+        dist.all_reduce(x, op=dist.ReduceOp.SUM, group=group)
     return x
+
+
+def import_flide_pack():
+    """Import Flide's `pack` helper across `flide>=0.2` (`backbones.pack`) and `0.1.x` (`runtime.pack`)."""
+    try:
+        from flide.backbones.pack import pack
+    except ImportError:
+        from flide.runtime.pack import pack
+    return pack
 
 
 def _free_port() -> int:
@@ -191,7 +203,7 @@ def _tpu_tp_worker(rank: int, size: int, port: int, model_type: str, model_dir: 
     from .cli import install_flide_tpu_shims
     install_flide_tpu_shims()
     from flide import backbones
-    from flide.runtime.pack import pack
+    pack = import_flide_pack()
 
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s tpu-tp{rank} %(name)s %(message)s")
     try:
@@ -222,13 +234,20 @@ def _tpu_tp_worker(rank: int, size: int, port: int, model_type: str, model_dir: 
 
 
 def launch_tpu_tp(model_type: str, model_dir: str, device: str, dtype: str,
-                  size: int, options: dict) -> TpuTPBackbone:
+                  size: int, options: dict, tp_group: Any = None) -> TpuTPBackbone:
     """Launch `size` TorchTPU TP workers (rank 0 in current process, ranks 1..size-1 spawned)."""
+    if size < 1:
+        raise ValueError(f"TP size must be >= 1, got {size}")
+    opts = dict(options)
+    opts_group = opts.pop("tp_group", None)
+    if tp_group is not None or opts_group is not None:
+        raise ValueError(
+            "launch_tpu_tp creates a standalone TP WORLD and does not accept an external tp_group; "
+            "use `flide-tpu serve-dist` under torch.distributed.run for TPxDP subgroups"
+        )
     import torch.multiprocessing as mp
     from flide import backbones
 
-    if size < 1:
-        raise ValueError(f"TP size must be >= 1, got {size}")
     dev0 = resolve_device(device)
     first = dev0.index or 0
     avail = device_count()
@@ -241,14 +260,16 @@ def launch_tpu_tp(model_type: str, model_dir: str, device: str, dtype: str,
         a, b = ctx.Pipe()
         p = ctx.Process(
             target=_tpu_tp_worker,
-            args=(r, size, port, model_type, model_dir, f"tpu:{first + r}", dtype, options, b),
+            args=(r, size, port, model_type, model_dir, f"tpu:{first + r}", dtype, opts, b),
             daemon=True,
         )
         p.start()
         conns.append(a)
         procs.append(p)
     init_tpu_dist(0, size, port, dev0)
-    local = backbones.get(model_type).load(model_dir, device=str(dev0), dtype=dtype, tp=(0, size), **options)
+    local = backbones.get(model_type).load(
+        model_dir, device=str(dev0), dtype=dtype, tp=(0, size), **opts
+    )
     for r, c in enumerate(conns, 1):
         msg = c.recv()
         if msg != "ready":

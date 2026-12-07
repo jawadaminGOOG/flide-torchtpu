@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import is_tpu_backend_enabled
+from ..device import ensure_tpu_imported
 from .qwen35 import Qwen35Tpu
 
 
@@ -9,6 +10,7 @@ def register_qwen35():
     """Programmatic helper returning `Qwen35Tpu` only when TPU backend is enabled."""
     if not is_tpu_backend_enabled():
         raise RuntimeError("TPU backend disabled (no TPU detected and FLIDE_BACKEND != tpu)")
+    ensure_tpu_imported()
     return Qwen35Tpu
 
 
@@ -22,6 +24,7 @@ def __getattr__(name: str):
     if name == "ActiveQwen35Tpu":
         if not is_tpu_backend_enabled():
             raise ImportError("flide-torchtpu inactive on non-TPU host (set FLIDE_BACKEND=tpu to force)")
+        ensure_tpu_imported()
         return Qwen35Tpu
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
