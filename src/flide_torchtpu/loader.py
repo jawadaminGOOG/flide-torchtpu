@@ -44,6 +44,16 @@ def split_dim(n: int, rank: int, size: int) -> slice:
     return slice(rank * n // size, (rank + 1) * n // size)
 
 
+def split_kv_heads(nkv: int, rank: int, size: int) -> slice:
+    """Slice KV heads for TP; replicates each KV head across rank groups when `size > nkv`."""
+    if size <= nkv:
+        return split_dim(nkv, rank, size)
+    if size % nkv:
+        raise ValueError(f"TP={size} must be a multiple of n_kv_heads={nkv} when TP > n_kv_heads")
+    kv_idx = rank // (size // nkv)
+    return slice(kv_idx, kv_idx + 1)
+
+
 def slice_tensor(t: torch.Tensor, idx: slice | tuple[slice, ...], dim: int = 0) -> torch.Tensor:
     if isinstance(idx, tuple):
         return torch.cat([t.narrow(dim, s.start, s.stop - s.start) for s in idx], dim).contiguous()
@@ -85,7 +95,7 @@ def qwen35_tp_cuts(layers: Any, layer_types: list[str], rank: int, size: int) ->
             nh = m.q_proj.weight.shape[0] // (2 * hd)
             nkv = m.k_proj.weight.shape[0] // hd
             hq = split_dim(nh, rank, size)
-            hk = split_dim(nkv, rank, size)
+            hk = split_kv_heads(nkv, rank, size)
             kv = slice(hk.start * hd, hk.stop * hd)
             cuts.update({
                 "self_attn.q_proj.weight": (0, slice(hq.start * 2 * hd, hq.stop * 2 * hd)),
@@ -121,6 +131,7 @@ def load_qwen35_weights(
     tp: tuple[int, int] | None = None,
     layer_types: list[str] | None = None,
     quantize_fp8: bool = False,
+    shard_embed: bool = False,
 ) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor]], list | None]:
     """Load safetensors into `model` on `device` via CPU staging with optional TP slicing and FP8 quantization."""
     from safetensors import safe_open
@@ -134,6 +145,7 @@ def load_qwen35_weights(
     )
     cuts = None
     where_re = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
+    embed_re = re.compile(r"(?:^|\.)embed_tokens\.weight$")
     if tp is not None and tp[1] > 1:
         assert layer_types is not None
         cuts = qwen35_tp_cuts(list(layers), layer_types, *tp)
@@ -175,6 +187,8 @@ def load_qwen35_weights(
                             if li < len(cuts) and sub in cuts[li]:
                                 dim, idx = cuts[li][sub]
                                 src = slice_tensor(src, idx, dim)
+                        elif shard_embed and tp is not None and embed_re.search(name):
+                            src = slice_tensor(src, split_dim(src.shape[0], tp[0], tp[1]), 0)
 
                     if quantize_fp8 and is_fp8_target(name):
                         q, s = quantize_rows(src)

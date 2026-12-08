@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flide-torchtpu"
-version = "0.2.0"
+version = "0.3.0"
 description = "Out-of-tree TorchTPU backend plugin for OmniJev/Flide System-One decision inference"
 readme = "README.md"
 license = "Apache-2.0"

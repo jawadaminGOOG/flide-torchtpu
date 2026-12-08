@@ -49,6 +49,30 @@ class TpuRowParallel:
         return dist_all_reduce(y, group=self.tp_group)
 
 
+class TpuVocabParallelEmbedding(torch.nn.Module):
+    """Vocab-sharded embedding for headless/untied checkpoints (all-reduce across TP)."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        vocab_start: int,
+        vocab_end: int,
+        tp_group: Any = None,
+    ):
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.vocab_start = int(vocab_start)
+        self.vocab_end = int(vocab_end)
+        self.tp_group = tp_group
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        mask = (ids >= self.vocab_start) & (ids < self.vocab_end)
+        local_ids = torch.where(mask, ids - self.vocab_start, torch.zeros_like(ids))
+        out = torch.nn.functional.embedding(local_ids, self.weight)
+        out = torch.where(mask.unsqueeze(-1), out, torch.zeros_like(out))
+        return dist_all_reduce(out, group=self.tp_group)
+
+
 class _Headless(torch.nn.Module):
     def __init__(self, model: torch.nn.Module):
         super().__init__()
@@ -163,6 +187,9 @@ class Qwen35Tpu(_FlideBackbone):
         if quantize not in (None, "fp8"):
             raise ValueError(f"flide-torchtpu supports quantize=None or 'fp8', got {quantize!r}")
 
+        # Shard embed_tokens across TP strictly on headless checkpoints (e.g. kev-27b);
+        # never shard tied lm_head/embed_tokens (e.g. OneJev1.6-4B) where output_head() reads full vocab.
+        shard_embed = bool(headless and tp is not None and tp[1] > 1)
         fp8_store, _ = load_qwen35_weights(
             model,
             model_dir,
@@ -173,6 +200,7 @@ class Qwen35Tpu(_FlideBackbone):
             tp=tp,
             layer_types=layer_types,
             quantize_fp8=(quantize == "fp8"),
+            shard_embed=shard_embed,
         )
         if headless:
             model = _Headless(model)
@@ -187,6 +215,7 @@ class Qwen35Tpu(_FlideBackbone):
             fp8_store=(fp8_store, names) if fp8_store else None,
             tp=tp,
             tp_group=tp_group,
+            sharded_embed=shard_embed,
             **options,
         )
 
@@ -203,6 +232,7 @@ class Qwen35Tpu(_FlideBackbone):
         tp_rank: int | None = None,
         tp_size: int | None = None,
         tp_group: Any = None,
+        sharded_embed: bool = False,
         **_,
     ):
         self.causal_lm = causal_lm
@@ -220,6 +250,19 @@ class Qwen35Tpu(_FlideBackbone):
         self.compile_graphs = compile_graphs
         self.tp = _normalize_tp(tp, tp_rank, tp_size)
         self.tp_group = tp_group if self.tp is not None else None
+        self.sharded_embed = bool(sharded_embed and self.tp is not None)
+        if self.sharded_embed:
+            out_emb = causal_lm.get_output_embeddings() if hasattr(causal_lm, "get_output_embeddings") else None
+            if out_emb is not None and getattr(self.config, "tie_word_embeddings", True):
+                raise ValueError("sharded_embed is only supported for headless or untied checkpoints")
+            rank, _ = self.tp
+            local_vocab = int(self.lm.embed_tokens.weight.shape[0])
+            self.lm.embed_tokens = TpuVocabParallelEmbedding(
+                self.lm.embed_tokens.weight.data,
+                vocab_start=rank * local_vocab,
+                vocab_end=(rank + 1) * local_vocab,
+                tp_group=self.tp_group,
+            )
         self.fp8 = False
         self._graphs = None
 

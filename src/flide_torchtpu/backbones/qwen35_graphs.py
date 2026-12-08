@@ -39,6 +39,16 @@ def _parse_ladder_env() -> tuple[int, ...]:
     return tuple(vals)
 
 
+def _parse_pos_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    val = int(raw)
+    if val < 1:
+        raise ValueError(f"{name} must be >= 1, got {val}")
+    return val
+
+
 class TpuRequestGraphs:
     """Static-bucket compiled flat graphs for `Qwen35Tpu`."""
 
@@ -47,11 +57,22 @@ class TpuRequestGraphs:
     read_spots = True
     media = False
 
-    def __init__(self, bb: Any, flat_ladder: tuple[int, ...] | None = None):
+    def __init__(
+        self,
+        bb: Any,
+        flat_ladder: tuple[int, ...] | None = None,
+        *,
+        p_max: int | None = None,
+        b_max: int | None = None,
+        r_max: int | None = None,
+    ):
         self.bb = bb
         self.device = bb.device
         self.flat_ladder = flat_ladder or _parse_ladder_env()
         self.flat_max = int(self.flat_ladder[-1])
+        self.p_max = p_max if p_max is not None else _parse_pos_int_env("FLIDE_TPU_P_MAX", P_MAX)
+        self.b_max = b_max if b_max is not None else _parse_pos_int_env("FLIDE_TPU_B_MAX", B_MAX)
+        self.r_max = r_max if r_max is not None else _parse_pos_int_env("FLIDE_TPU_R_MAX", R_MAX)
         self.graphs: dict[tuple[str, int], Any] = {}
         self.failed: set[tuple[str, int]] = set()
         self._compiled_fn = None
@@ -103,7 +124,7 @@ class TpuRequestGraphs:
 
     def flat_rung(self, requests: int, tokens: int, branches: int, chunks: int, reads: int = 0) -> int | None:
         del chunks
-        if not requests or requests > P_MAX or branches > B_MAX or reads > R_MAX:
+        if not requests or requests > self.p_max or branches > self.b_max or reads > self.r_max:
             return None
         for T in self.flat_ladder:
             if T >= tokens:
@@ -122,12 +143,12 @@ class TpuRequestGraphs:
         ids = np.zeros(T, dtype=np.int32)
         pos = np.zeros(T, dtype=np.int32)
         ranges = np.zeros((4, T), dtype=np.int32)
-        prefix_cu = np.zeros(P_MAX + 1, dtype=np.int32)
-        prefix_lens = np.zeros(P_MAX, dtype=np.int32)
-        branch_cu = np.zeros(B_MAX + 1, dtype=np.int32)
-        branch_lens = np.zeros(B_MAX, dtype=np.int32)
-        branch_h0 = np.zeros(B_MAX, dtype=np.int32)
-        reads = np.zeros(R_MAX, dtype=np.int32)
+        prefix_cu = np.zeros(self.p_max + 1, dtype=np.int32)
+        prefix_lens = np.zeros(self.p_max, dtype=np.int32)
+        branch_cu = np.zeros(self.b_max + 1, dtype=np.int32)
+        branch_lens = np.zeros(self.b_max, dtype=np.int32)
+        branch_h0 = np.zeros(self.b_max, dtype=np.int32)
+        reads = np.zeros(self.r_max, dtype=np.int32)
 
         # Normalize single-branch requests into one causal sequence (matching Flide)
         items = []

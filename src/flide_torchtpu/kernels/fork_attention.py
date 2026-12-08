@@ -36,6 +36,22 @@ _PALLAS_BLOCK_Q = 256
 _PALLAS_BLOCK_K = 512
 
 
+def _resolve_pallas_blocks(
+    block_q: int | None = None,
+    block_k: int | None = None,
+) -> tuple[int, int]:
+    bq = int(block_q if block_q is not None else os.environ.get("FLIDE_TPU_ATTN_BQ", str(_PALLAS_BLOCK_Q)))
+    bk = int(block_k if block_k is not None else os.environ.get("FLIDE_TPU_ATTN_BK", str(_PALLAS_BLOCK_K)))
+    for name, val in (("block_q", bq), ("block_k", bk)):
+        if val < 128 or val % 128 != 0:
+            raise ValueError(f"{name} must be a multiple of 128 >= 128, got {val}")
+    return bq, bk
+
+
+def _scaling_tag(scaling: float) -> str:
+    return f"{float(scaling):.8g}".replace(".", "p").replace("-", "m")
+
+
 def build_block_sparse_plan_np(
     ranges: np.ndarray,
     block_q: int = _PALLAS_BLOCK_Q,
@@ -436,7 +452,7 @@ def _make_tpu_pallas_fork_attn_op(
                 lo2_k = lo2_ref[...] if bk_reps == 1 else jnp.concatenate([lo2_ref[...]] * bk_reps, axis=1)
                 hi2_k = hi2_ref[...] if bk_reps == 1 else jnp.concatenate([hi2_ref[...]] * bk_reps, axis=1)
                 kb = k_step * _bk + lax.broadcasted_iota(jnp.int32, (_bq, _bk), 1)
-                vis = ((kb >= lo1_k) & (kb < hi1_k)) | ((kb >= lo2_k) & (kb < hi2_k))
+                vis = (((kb >= lo1_k) & (kb < hi1_k)) | ((kb >= lo2_k) & (kb < hi2_k))) & (kb < T)
                 for g_idx in range(_groups):
                     _update_group(g_idx, k_tile, v_tile, vis)
 
@@ -504,7 +520,8 @@ def _make_tpu_pallas_fork_attn_op(
         _bk=block_k,
         _align_t=align_t,
     )
-    op = tpallas.jax_op(f"pallas::flide_fork_attn_mosaic_{hq}_{hkv}_{head_dim}_{block_q}_{block_k}", wrapped)
+    stag = _scaling_tag(scaling)
+    op = tpallas.jax_op(f"pallas::flide_fork_attn_mosaic_{hq}_{hkv}_{head_dim}_{block_q}_{block_k}_{stag}", wrapped)
 
     def _fake(q, k, v, ranges):
         del k, v, ranges
@@ -522,9 +539,12 @@ def get_tpu_fork_attn_op(
     k_block: int = 256,
     *,
     backend: str | None = None,
+    block_q: int | None = None,
+    block_k: int | None = None,
 ) -> Callable:
     mode = (backend or os.environ.get("FLIDE_TPU_FORK_ATTN", "pallas")).strip().lower()
-    key = (mode, hq, hkv, head_dim, round(float(scaling), 8), k_block)
+    bq, bk = _resolve_pallas_blocks(block_q, block_k)
+    key = (mode, hq, hkv, head_dim, round(float(scaling), 8), bq if mode != "scan" else k_block, bk if mode != "scan" else None)
     if key in _ATTN_OPS:
         return _ATTN_OPS[key]
     with _ATTN_LOCK:
@@ -532,7 +552,7 @@ def get_tpu_fork_attn_op(
             return _ATTN_OPS[key]
         if mode != "scan":
             try:
-                op = _make_tpu_pallas_fork_attn_op(hq, hkv, head_dim, scaling)
+                op = _make_tpu_pallas_fork_attn_op(hq, hkv, head_dim, scaling, block_q=bq, block_k=bk)
                 _ATTN_OPS[key] = op
                 return op
             except Exception as exc:
