@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -15,16 +17,21 @@ from flide_torchtpu.cli import (
     build_serve_dist_parser,
     resolve_prefix_tree_cli_options,
 )
+from flide_torchtpu.kernels import fork_attention_paged as fap_mod
+from flide_torchtpu.kernels import gdn as gdn_mod
 from flide_torchtpu.kernels.fork_attention_paged import (
     build_paged_3span_plan_jax,
     build_paged_3span_plan_np,
+    get_tpu_paged_3span_attn_op,
     paged_3span_attention,
+    paged_3span_attention_pallas,
     paged_3span_attention_ref,
     select_pages_per_compute_block,
 )
 from flide_torchtpu.kernels.gdn import (
     GdnTreeLevelSpec,
     _gdn_flat_two_pass_cpu,
+    _get_tpu_gdn_tree_level_op,
     gdn_tree_forward,
     gdn_tree_level_step,
     has_vllm_torchtpu_gdn_state_indexed,
@@ -829,21 +836,555 @@ def test_gdn_state_indexed_v3_hook_detection_and_dispatch():
 
 
 # ---------------------------------------------------------------------------
+# Review Gate A Regression Tests (All CRITICAL / HIGH / MEDIUM / LOW Fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_jax_op_registrations_have_concrete_jax_array_annotations(monkeypatch):
+    """Both paged_3span_attn and gdn_tree_level jax_op registrations carry concrete jax.Array __annotations__."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    registered: dict[str, object] = {}
+
+    class _FakeOp:
+        def __init__(self, fn):
+            self.fn = fn
+            self.fake = None
+
+        def register_fake(self, fake_fn):
+            self.fake = fake_fn
+
+    def _fake_jax_op(name, fn):
+        registered[name] = fn
+        return _FakeOp(fn)
+
+    fake_pallas = types.ModuleType("torch_tpu._internal.pallas")
+    fake_pallas.jax_op = _fake_jax_op  # type: ignore[attr-defined]
+    fake_internal = types.ModuleType("torch_tpu._internal")
+    fake_internal.pallas = fake_pallas  # type: ignore[attr-defined]
+    fake_torch_tpu = types.ModuleType("torch_tpu")
+    fake_torch_tpu._internal = fake_internal  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch_tpu", fake_torch_tpu)
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal", fake_internal)
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal.pallas", fake_pallas)
+    monkeypatch.setattr(fap_mod, "_PAGED_ATTN_OPS", {})
+    monkeypatch.setattr(gdn_mod, "_TREE_OP_CACHE", {})
+
+    # 1. Paged 3-span attention jax_op annotations
+    op_attn = get_tpu_paged_3span_attn_op(hq=8, hkv=2, head_dim=128, scaling=0.125, block_q=128, pages_per_compute_block=1)
+    attn_fn = op_attn.fn
+    assert attn_fn.__annotations__ == {
+        "q": jax.Array,
+        "k_pool": jax.Array,
+        "v_pool": jax.Array,
+        "page_table": jax.Array,
+        "ranges": jax.Array,
+        "return": jax.Array,
+    }
+
+    # 2. GDN tree while-loop jax_op annotations (16 args + tuple return)
+    expected_gdn_ann = {
+        "qkv": jax.Array,
+        "b": jax.Array,
+        "a": jax.Array,
+        "conv_weight": jax.Array,
+        "a_log": jax.Array,
+        "dt_bias": jax.Array,
+        "conv_pool": jax.Array,
+        "rec_pool": jax.Array,
+        "seg_cu": jax.Array,
+        "seg_lens": jax.Array,
+        "n_segs": jax.Array,
+        "read_state_indices": jax.Array,
+        "write_state_indices": jax.Array,
+        "skip_writeback": jax.Array,
+        "snapshot_slots": jax.Array,
+        "out_init": jax.Array,
+        "return": tuple[jax.Array, jax.Array, jax.Array],
+    }
+    op_while = _get_tpu_gdn_tree_level_op(2, 4, 8, 8, 4, 0, "fp32", use_v3_state_indexed=False)
+    assert op_while.fn.__annotations__ == expected_gdn_ann
+
+    # 3. GDN tree v3 state-indexed jax_op annotations + multi-level preservation + n_segs==0 + seq_lens guard
+    def _mock_fused_v3(
+        qkv, b, a, conv_weight, conv_bias, a_log, dt_bias,
+        query_start_loc, distribution, seq_lens, states,
+        read_state_indices, write_state_indices, skip_writeback,
+        n_kq, n_v, d_k, d_v, kernel_size, zero_initialize_out,
+    ):
+        del b, a, conv_weight, conv_bias, a_log, dt_bias, query_start_loc, distribution
+        del read_state_indices, write_state_indices, skip_writeback, n_kq, kernel_size, zero_initialize_out
+        # Simulate v3 zero-initialized output (zeros outside span, 7.0 inside, with seq_lens encoded in cp_out[0,0,:2])
+        y = jnp.full((qkv.shape[0], n_v, d_v), 7.0, dtype=qkv.dtype)
+        cp_in, rp_in = states
+        cp_out = cp_in.at[0, 0, : seq_lens.shape[0]].set(seq_lens.astype(cp_in.dtype))
+        return (cp_out, rp_in), y
+
+    fake_wrapper = types.ModuleType("vllm_torchtpu.kernels.gdn.v3.wrapper")
+    fake_wrapper.fused_conv1d_gdn = _mock_fused_v3  # type: ignore[attr-defined]
+    fake_v3_pkg = types.ModuleType("vllm_torchtpu.kernels.gdn.v3")
+    fake_v3_pkg.wrapper = fake_wrapper  # type: ignore[attr-defined]
+    fake_gdn_pkg = types.ModuleType("vllm_torchtpu.kernels.gdn")
+    fake_gdn_pkg.v3 = fake_v3_pkg  # type: ignore[attr-defined]
+    fake_k_pkg = types.ModuleType("vllm_torchtpu.kernels")
+    fake_k_pkg.gdn = fake_gdn_pkg  # type: ignore[attr-defined]
+    fake_vt_pkg = types.ModuleType("vllm_torchtpu")
+    fake_vt_pkg.kernels = fake_k_pkg  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu", fake_vt_pkg)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.kernels", fake_k_pkg)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.kernels.gdn", fake_gdn_pkg)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.kernels.gdn.v3", fake_v3_pkg)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.kernels.gdn.v3.wrapper", fake_wrapper)
+
+    op_v3 = _get_tpu_gdn_tree_level_op(2, 4, 8, 8, 4, 0, "fp32", use_v3_state_indexed=True)
+    v3_core = op_v3.fn
+    assert v3_core.__annotations__ == expected_gdn_ann
+
+    T, conv_dim = 12, 64
+    qkv_j = jnp.zeros((T, conv_dim), dtype=jnp.float32)
+    b_j = jnp.zeros((T, 4), dtype=jnp.float32)
+    a_j = jnp.zeros((T, 4), dtype=jnp.float32)
+    cw_j = jnp.zeros((conv_dim, 1, 4), dtype=jnp.float32)
+    alog_j = jnp.zeros((4,), dtype=jnp.float32)
+    dtb_j = jnp.zeros((4,), dtype=jnp.float32)
+    cp_j = jnp.ones((4, 3, conv_dim), dtype=jnp.float32)
+    rp_j = jnp.ones((4, 4, 8, 8), dtype=jnp.float32)
+    out_init = jnp.full((T, 4, 8), 3.0, dtype=jnp.float32)
+
+    # Active span [4, 8): must preserve prior level outputs in [0, 4) and [8, 12) = 3.0, update [4, 8) = 7.0
+    out_merged, cp_merged, _ = jax.jit(v3_core)(
+        qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp_j, rp_j,
+        jnp.array([4, 8, 8], dtype=jnp.int32),
+        jnp.array([4, 0], dtype=jnp.int32),
+        jnp.array([1], dtype=jnp.int32),
+        jnp.array([1, 2], dtype=jnp.int32),  # seg 1 has len 0 with read_idx=2 -> seq_lens must stay 0!
+        jnp.array([2, 0], dtype=jnp.int32),
+        jnp.array([False, True]),
+        jnp.zeros((2, 1), dtype=jnp.int32),
+        out_init,
+    )
+    out_np = np.asarray(jax.device_get(out_merged))
+    cp_np = np.asarray(jax.device_get(cp_merged))
+    assert np.all(out_np[:4] == 3.0)
+    assert np.all(out_np[4:8] == 7.0)
+    assert np.all(out_np[8:] == 3.0)
+    # seq_lens[0] == 5 (4 + 1 since read_idx=1 & len>0), seq_lens[1] == 0 (len==0 even though read_idx=2!)
+    assert cp_np[0, 0, :2].tolist() == [5.0, 0.0]
+
+    # n_segs == 0 must skip v3 via lax.cond and preserve out_init untouched!
+    out_zero, cp_zero, rp_zero = jax.jit(v3_core)(
+        qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp_j, rp_j,
+        jnp.array([0, 0, 0], dtype=jnp.int32),
+        jnp.array([0, 0], dtype=jnp.int32),
+        jnp.array([0], dtype=jnp.int32),
+        jnp.array([1, 2], dtype=jnp.int32),
+        jnp.array([2, 3], dtype=jnp.int32),
+        jnp.array([False, False]),
+        jnp.zeros((2, 1), dtype=jnp.int32),
+        out_init,
+    )
+    assert np.all(np.asarray(jax.device_get(out_zero)) == 3.0)
+    assert np.array_equal(np.asarray(jax.device_get(cp_zero)), np.asarray(jax.device_get(cp_j)))
+    assert np.array_equal(np.asarray(jax.device_get(rp_zero)), np.asarray(jax.device_get(rp_j)))
+
+
+def test_gdn_tree_forward_v3_hook_preserves_prior_levels_and_guards_empty_segments():
+    """Multi-level gdn_tree_forward with v3_fn preserves prior levels' outputs, guards n_segs==0, and fixes seq_lens."""
+    n_kq, n_v, d_k, d_v, K = 2, 4, 4, 4, 4
+    conv_dim = 2 * n_kq * d_k + n_v * d_v
+    T = 20
+    calls: list[dict] = []
+
+    def _mock_v3(
+        qkv, b, a, states, conv_weight, conv_bias, a_log, dt_bias,
+        query_start_loc, seq_lens, read_state_indices, write_state_indices,
+        skip_writeback, n_kq, n_v, d_k, d_v, kernel_size, n_segs,
+    ):
+        del b, a, conv_weight, conv_bias, a_log, dt_bias, kernel_size
+        n_act = int(n_segs.item())
+        lo, hi = int(query_start_loc[0].item()), int(query_start_loc[n_act].item())
+        val = float(len(calls) + 1) * 10.0
+        calls.append({
+            "lo": lo,
+            "hi": hi,
+            "seq_lens": seq_lens.tolist(),
+            "read": read_state_indices.tolist(),
+            "write": write_state_indices.tolist(),
+        })
+        # Deliberately zero outside [lo, hi) just like v3 zero_initialize_out=True
+        y = torch.zeros(qkv.shape[0], n_v, d_v, dtype=qkv.dtype)
+        y[lo:hi] = val
+        return states, y
+
+    lvl0 = GdnTreeLevelSpec(
+        seg_cu=torch.tensor([0, 6, 6], dtype=torch.int32),
+        seg_lens=torch.tensor([6, 0], dtype=torch.int32),
+        n_segs=1,
+        read_state_indices=torch.tensor([0, 3], dtype=torch.int32),  # padded 0-len seg with read_idx=3
+        write_state_indices=torch.tensor([1, 0], dtype=torch.int32),
+        skip_writeback=torch.tensor([False, True]),
+    )
+    lvl1 = GdnTreeLevelSpec(
+        seg_cu=torch.tensor([6, 11, 16, 16], dtype=torch.int32),
+        seg_lens=torch.tensor([5, 5, 0], dtype=torch.int32),
+        n_segs=2,
+        read_state_indices=torch.tensor([1, 1, 2], dtype=torch.int32),  # padded 0-len seg with read_idx=2
+        write_state_indices=torch.tensor([2, 3, 0], dtype=torch.int32),
+        skip_writeback=torch.tensor([True, True, True]),
+    )
+    lvl_empty = GdnTreeLevelSpec(
+        seg_cu=torch.tensor([16, 16], dtype=torch.int32),
+        seg_lens=torch.tensor([0], dtype=torch.int32),
+        n_segs=0,
+        read_state_indices=torch.tensor([1], dtype=torch.int32),
+        write_state_indices=torch.tensor([2], dtype=torch.int32),
+        skip_writeback=torch.tensor([False]),
+    )
+
+    out, _, _ = gdn_tree_forward(
+        torch.zeros(T, conv_dim),
+        torch.zeros(T, n_v),
+        torch.zeros(T, n_v),
+        torch.zeros(conv_dim, 1, K),
+        None,
+        torch.zeros(n_v),
+        torch.zeros(n_v),
+        [lvl0, lvl1, lvl_empty],
+        n_kq, n_v, d_k, d_v,
+        v3_fn=_mock_v3,
+    )
+    # Only 2 calls (lvl_empty with n_segs==0 must NOT call v3!)
+    assert len(calls) == 2
+    # Zero-length segments with read_state_indices > 0 MUST keep seq_lens == 0 (never 1!)
+    assert calls[0]["seq_lens"] == [6, 0]
+    assert calls[1]["seq_lens"] == [6, 6, 0]
+    # Level 0 outputs [0:6] == 10.0 preserved after Level 1 [6:16] == 20.0; padding [16:20] == 0.0
+    assert torch.all(out[0:6] == 10.0)
+    assert torch.all(out[6:16] == 20.0)
+    assert torch.all(out[16:20] == 0.0)
+
+
+def test_step_plan_interleaved_alloc_evict_lockstep_and_monotonic_step_id():
+    """Interleaved allocs+evicts before export_step_plan mirror exact page/mark free-lists; duplicate step_id rejected."""
+    kw = dict(
+        num_attn_layers=1, num_kv_heads=2, head_dim=8, max_pages=4,
+        num_gdn_layers=1, gdn_num_v_heads=2, gdn_head_k_dim=8, gdn_head_v_dim=8,
+        gdn_conv_dim=16, gdn_conv_kernel=4, max_marks=3, allocate_buffers=False,
+    )
+    rank0 = TPURadixKVArena(**kw)
+    worker = TPURadixKVArena(**kw)
+
+    # Interleave multiple inserts & evictions BEFORE a single export_step_plan()!
+    ins1 = rank0.insert(np.concatenate([_make_block(1), _make_block(2)]), save_terminal_mark=True)
+    ins2 = rank0.insert(np.concatenate([_make_block(3), _make_block(4)]), save_terminal_mark=True)
+    # Forces eviction of ins1 (pages 1,2 + mark 1) and reallocation of page 1!
+    ins3 = rank0.insert(np.concatenate([_make_block(5), _make_block(6), _make_block(7)]), save_terminal_mark=True)
+    # Manual extra eviction followed by another insert before export
+    rank0.evict_one()
+    ins4 = rank0.insert(np.concatenate([_make_block(8)]), save_terminal_mark=True)
+    rank0.debug_invariants()
+
+    plan1 = rank0.export_step_plan(
+        page_table=ins4.page_ids,
+        write_pages=list(ins1.new_page_ids) + list(ins2.new_page_ids) + list(ins3.new_page_ids) + list(ins4.new_page_ids),
+        mark_slots=list(ins1.mark_slots) + list(ins4.mark_slots),
+        max_logical_pages=6,
+    )
+    unpacked1 = StepPlan.from_flat_int32(plan1.to_flat_int32())
+    worker.apply_step_plan(unpacked1)
+
+    assert worker._allocated_pages == rank0._allocated_pages
+    assert list(worker._free_pages) == list(rank0._free_pages)
+    assert worker._allocated_marks == rank0._allocated_marks
+    assert list(worker._free_marks) == list(rank0._free_marks)
+    assert worker.step_id == rank0.step_id
+    worker.debug_invariants()
+
+    # Re-applying duplicate step_id in same generation must raise ValueError
+    with pytest.raises(ValueError, match="Non-monotonic"):
+        worker.apply_step_plan(unpacked1)
+
+    # Advance to step 2, then verify out-of-order step 1 is also rejected
+    ins5 = rank0.insert(np.concatenate([_make_block(9), _make_block(10)]), save_terminal_mark=True)
+    plan2 = rank0.export_step_plan(page_table=ins5.page_ids, write_pages=ins5.new_page_ids, mark_slots=ins5.mark_slots)
+    worker.apply_step_plan(StepPlan.from_flat_int32(plan2.to_flat_int32()))
+    assert worker._allocated_pages == rank0._allocated_pages
+    assert list(worker._free_pages) == list(rank0._free_pages)
+    assert worker._allocated_marks == rank0._allocated_marks
+    assert list(worker._free_marks) == list(rank0._free_marks)
+    with pytest.raises(ValueError, match="Non-monotonic"):
+        worker.apply_step_plan(unpacked1)
+
+
+def test_radix_node_identity_equality_on_collision_bucket_eviction_and_split():
+    """@dataclass(eq=False) prevents numpy array truth-value crashes on collision-bucket eviction & split."""
+    const_digest = b"\x55" * 16
+    arena = TPURadixKVArena(
+        num_attn_layers=1, num_kv_heads=2, head_dim=8, max_pages=6,
+        hash_fn=lambda _t, _m: const_digest, allocate_buffers=False,
+    )
+    b1, b2, b3, b4, b5 = (_make_block(i) for i in range(1, 6))
+    arena.insert(np.concatenate([b1, b2]))
+    arena.insert(np.concatenate([b3, b4]))
+    # Split second node in collision bucket (calls bucket.index(node))
+    arena.insert(np.concatenate([b3, b5]))
+    arena.debug_invariants()
+    # Evict leaves in collision bucket (calls bucket.remove(victim))
+    assert arena.evict_one() is not None
+    assert arena.evict_one() is not None
+    arena.debug_invariants()
+
+
+def test_batch_invariant_propagation_flide_settings_and_serve_dist(monkeypatch):
+    """flide.settings.batch_invariant=True refuses bf16 in Qwen35Tpu, and _serve_dist forwards batch_invariant to Engine."""
+    import flide.settings as flide_settings
+    from flide_torchtpu import cli as cli_mod
+
+    monkeypatch.setattr(flide_settings, "batch_invariant", True)
+    monkeypatch.setenv("FLIDE_TPU_SESSION_MARK_DTYPE", "bf16")
+    with pytest.raises(ValueError, match="refused"):
+        Qwen35Tpu(_MiniQwen35CausalLM().eval(), device=torch.device("cpu"), dtype=torch.float32)
+
+    # Also verify _serve_dist passes batch_invariant=True to Engine(...)
+    monkeypatch.setattr(flide_settings, "batch_invariant", False)
+    monkeypatch.delenv("FLIDE_TPU_SESSION_MARK_DTYPE", raising=False)
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+
+    captured_engine_kwargs: dict = {}
+
+    class _FakeFamily:
+        name = "fake"
+
+    class _FakeEngine:
+        def __init__(self, *a, **kw):
+            del a
+            captured_engine_kwargs.update(kw)
+
+    fake_uvicorn = types.ModuleType("uvicorn")
+    fake_uvicorn.run = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_serve = types.ModuleType("flide.api.serve")
+    fake_serve._family_options = lambda _f, _kv: {}  # type: ignore[attr-defined]
+    fake_serve.default_name = lambda m: m  # type: ignore[attr-defined]
+    fake_serve.freeze_heap = lambda: None  # type: ignore[attr-defined]
+    fake_server = types.ModuleType("flide.api.server")
+    fake_server.create_app = lambda *a, **kw: object()  # type: ignore[attr-defined]
+    fake_engine_mod = types.ModuleType("flide.runtime.engine")
+    fake_engine_mod.Engine = _FakeEngine  # type: ignore[attr-defined]
+    fake_engine_mod.model_config = lambda _m: types.SimpleNamespace(model_type="qwen3_5")  # type: ignore[attr-defined]
+    fake_engine_mod.resolve_model = lambda m: m  # type: ignore[attr-defined]
+    fake_offline = types.ModuleType("flide.runtime.offline")
+    fake_offline.parse_kv = lambda _x: {}  # type: ignore[attr-defined]
+    fake_online = types.ModuleType("flide.runtime.online")
+    fake_online.Batcher = lambda *a, **kw: object()  # type: ignore[attr-defined]
+    fake_formats = types.ModuleType("flide.formats")
+    fake_formats.detect = lambda _m, _c, _f: _FakeFamily()  # type: ignore[attr-defined]
+
+    import flide
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "flide.api.serve", fake_serve)
+    monkeypatch.setitem(sys.modules, "flide.api.server", fake_server)
+    monkeypatch.setitem(sys.modules, "flide.runtime.engine", fake_engine_mod)
+    monkeypatch.setitem(sys.modules, "flide.runtime.offline", fake_offline)
+    monkeypatch.setitem(sys.modules, "flide.runtime.online", fake_online)
+    monkeypatch.setitem(sys.modules, "flide.formats", fake_formats)
+    monkeypatch.setattr(flide, "formats", fake_formats, raising=False)
+    monkeypatch.setattr(cli_mod, "resolve_device", lambda _d: torch.device("cpu"))
+    monkeypatch.setattr(cli_mod, "import_flide_pack", lambda: (lambda x, _d: x))
+
+    cli_mod._serve_dist(["--model", "dummy", "--device", "cpu", "--batch-invariant"])
+    assert captured_engine_kwargs.get("batch_invariant") is True
+
+
+def test_gdn_snapshot_slots_zero_width_clobber_hazards_and_fp32_pool_guard():
+    """Verify (S, 0) snapshot_slots in JAX, shared-parent & snapshot clobber hazards, and fp32-vs-bf16 pool guard."""
+    torch.manual_seed(77)
+    n_kq, n_v, d_k, d_v, K = 2, 4, 4, 4, 4
+    conv_dim = 2 * n_kq * d_k + n_v * d_v
+    T = 128
+    qkv = torch.randn(T, conv_dim)
+    b = torch.randn(T, n_v)
+    a = torch.randn(T, n_v)
+    cw = torch.randn(conv_dim, 1, K) * 0.2
+    alog = torch.randn(n_v) * 0.2 - 1.0
+    dtb = torch.randn(n_v) * 0.1
+    cp = torch.zeros(6, K - 1, conv_dim, dtype=torch.float32)
+    rp_f32 = torch.zeros(6, n_v, d_k, d_v, dtype=torch.float32)
+    rp_bf16 = torch.zeros(6, n_v, d_k, d_v, dtype=torch.bfloat16)
+
+    # 1. Shared-parent self-clobber: both segs read slot 1, seg 0 writes slot 1 -> MUST raise!
+    with pytest.raises(ValueError, match="write_state_indices"):
+        gdn_tree_level_step(
+            qkv, b, a, cw, None, alog, dtb, cp, rp_f32,
+            torch.tensor([0, 64, 128], dtype=torch.int32),
+            torch.tensor([64, 64], dtype=torch.int32),
+            2,
+            torch.tensor([1, 1], dtype=torch.int32),
+            torch.tensor([1, 2], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v,
+            skip_writeback=torch.tensor([False, False]),
+        )
+
+    # 2. Snapshot-slot clobber of shared parent & sibling parent -> MUST raise!
+    with pytest.raises(ValueError, match="snapshot_slots"):
+        gdn_tree_level_step(
+            qkv, b, a, cw, None, alog, dtb, cp, rp_f32,
+            torch.tensor([0, 64, 128], dtype=torch.int32),
+            torch.tensor([64, 64], dtype=torch.int32),
+            2,
+            torch.tensor([1, 1], dtype=torch.int32),
+            torch.tensor([2, 3], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v,
+            snapshot_every=128,
+            snapshot_slots=torch.tensor([[1], [4]], dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="snapshot_slots"):
+        gdn_tree_level_step(
+            qkv, b, a, cw, None, alog, dtb, cp, rp_f32,
+            torch.tensor([0, 64, 128], dtype=torch.int32),
+            torch.tensor([64, 64], dtype=torch.int32),
+            2,
+            torch.tensor([1, 2], dtype=torch.int32),
+            torch.tensor([3, 4], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v,
+            snapshot_every=128,
+            snapshot_slots=torch.tensor([[2], [5]], dtype=torch.int32),
+        )
+
+    # Sole-reader in-place update (read=[1], write=[1]) remains valid
+    y_sole, _, _ = gdn_tree_level_step(
+        qkv, b, a, cw, None, alog, dtb, cp.clone(), rp_f32.clone(),
+        torch.tensor([0, 128], dtype=torch.int32),
+        torch.tensor([128], dtype=torch.int32),
+        1,
+        torch.tensor([1], dtype=torch.int32),
+        torch.tensor([1], dtype=torch.int32),
+        n_kq, n_v, d_k, d_v,
+    )
+    assert y_sole.shape == (128, n_v, d_v)
+
+    # 3. fp32 mark_dtype vs bf16 rec_pool refused in gdn_tree_level_step, gdn_tree_forward, and JAX
+    with pytest.raises(ValueError, match="float32 rec_pool"):
+        gdn_tree_level_step(
+            qkv, b, a, cw, None, alog, dtb, cp, rp_bf16,
+            torch.tensor([0, 128], dtype=torch.int32),
+            torch.tensor([128], dtype=torch.int32),
+            1,
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([1], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v,
+            mark_dtype="fp32",
+        )
+    with pytest.raises(ValueError, match="float32 rec_pool"):
+        gdn_tree_forward(
+            qkv, b, a, cw, None, alog, dtb, [],
+            n_kq, n_v, d_k, d_v,
+            conv_pool=cp, rec_pool=rp_bf16, mark_dtype="fp32",
+        )
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    with pytest.raises(ValueError, match="float32 rec_pool"):
+        jax_gdn_tree_level_step_while(
+            jnp.asarray(qkv.numpy()), jnp.asarray(b.numpy()), jnp.asarray(a.numpy()),
+            jnp.asarray(cw.numpy()), jnp.asarray(alog.numpy()), jnp.asarray(dtb.numpy()),
+            jnp.asarray(cp.numpy()), jnp.zeros((6, n_v, d_k, d_v), dtype=jnp.bfloat16),
+            jnp.array([0, 128], dtype=jnp.int32), jnp.array([128], dtype=jnp.int32),
+            jnp.array([1], dtype=jnp.int32), jnp.array([0], dtype=jnp.int32),
+            jnp.array([1], dtype=jnp.int32), jnp.array([False]),
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K, mark_dtype="fp32",
+        )
+
+    # 4. snapshot_slots shape (S, 0) with snapshot_every=128 in JAX must NOT crash!
+    out_j, _, _ = jax_gdn_tree_level_step_while(
+        jnp.asarray(qkv.numpy()), jnp.asarray(b.numpy()), jnp.asarray(a.numpy()),
+        jnp.asarray(cw.numpy()), jnp.asarray(alog.numpy()), jnp.asarray(dtb.numpy()),
+        jnp.asarray(cp.numpy()), jnp.asarray(rp_f32.numpy()),
+        jnp.array([0, 128], dtype=jnp.int32), jnp.array([128], dtype=jnp.int32),
+        jnp.array([1], dtype=jnp.int32), jnp.array([0], dtype=jnp.int32),
+        jnp.array([1], dtype=jnp.int32), jnp.array([False]),
+        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+        snapshot_every=128,
+        snapshot_slots=jnp.zeros((1, 0), dtype=jnp.int32),
+        mark_dtype="fp32",
+    )
+    assert out_j.shape == (128, n_v, d_v)
+    assert np.isfinite(np.asarray(jax.device_get(out_j))).all()
+
+
+def test_paged_3span_attention_t0_rejection_and_jax_page_table_bounds():
+    """T == 0 rejected cleanly; JAX page_table validates eagerly and clamps OOB -> dump page 0 under jit."""
+    Hq, Hkv, D = 4, 2, 16
+    k_pool = torch.zeros(Hkv, 3, TPU_PAGE, D)
+    v_pool = torch.zeros(Hkv, 3, TPU_PAGE, D)
+    pt = torch.tensor([1, 2], dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="T must be >= 1"):
+        paged_3span_attention_ref(
+            torch.zeros(0, Hq, D), k_pool, v_pool, pt, torch.zeros(6, 0, dtype=torch.int32), 0.25
+        )
+    with pytest.raises(ValueError, match="T must be >= 1"):
+        paged_3span_attention_ref(
+            np.zeros((0, Hq, D), dtype=np.float32),
+            k_pool.numpy(), v_pool.numpy(), pt.numpy(), np.zeros((6, 0), dtype=np.int32), 0.25,
+        )
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    with pytest.raises(ValueError, match="T must be >= 1"):
+        paged_3span_attention_ref(
+            jnp.zeros((0, Hq, D), dtype=jnp.float32),
+            jnp.asarray(k_pool.numpy()), jnp.asarray(v_pool.numpy()),
+            jnp.asarray(pt.numpy()), jnp.zeros((6, 0), dtype=jnp.int32), 0.25,
+        )
+    with pytest.raises(ValueError, match="T must be >= 1"):
+        paged_3span_attention_pallas(
+            jnp.zeros((0, Hq, D), dtype=jnp.float32),
+            jnp.asarray(k_pool.numpy()), jnp.asarray(v_pool.numpy()),
+            jnp.asarray(pt.numpy()), jnp.zeros((6, 0), dtype=jnp.int32), 0.25,
+        )
+
+    # Eager JAX rejects OOB page_table with IndexError
+    q_j = jnp.ones((4, Hq, D), dtype=jnp.float32)
+    r_j = jnp.zeros((6, 4), dtype=jnp.int32).at[1, :].set(128)
+    with pytest.raises(IndexError, match="out-of-bounds"):
+        paged_3span_attention_ref(
+            q_j, jnp.asarray(k_pool.numpy()), jnp.asarray(v_pool.numpy()),
+            jnp.array([99, 1], dtype=jnp.int32), r_j, 0.25,
+        )
+    # Under jit, OOB page_table entry clamps cleanly to DUMP_PAGE_IDX=0 (zero output, no OOB!)
+    k_dirty = jnp.asarray(k_pool.numpy()).at[:, DUMP_PAGE_IDX].set(1e5)
+    v_dirty = jnp.asarray(v_pool.numpy()).at[:, DUMP_PAGE_IDX].set(-1e5)
+    jitted = jax.jit(lambda pt_in: paged_3span_attention_ref(q_j, k_dirty, v_dirty, pt_in, r_j, 0.25))
+    out_clamped = np.asarray(jax.device_get(jitted(jnp.array([99, -5], dtype=jnp.int32))))
+    assert np.isfinite(out_clamped).all()
+    assert float(np.abs(out_clamped).max()) == 0.0
+
+
+# ---------------------------------------------------------------------------
 # Isolation & Zero-Touch Guarantees
 # ---------------------------------------------------------------------------
 
 
 def test_fork_attention_py_untouched_and_default_path_unchanged(monkeypatch):
-    """Verify fork_attention.py has zero git diff and default FLIDE_TPU_PREFIX_TREE=0 path is unchanged."""
+    """Verify fork_attention.py has zero git diff (working tree & vs main) and default path is unchanged."""
     repo_root = Path(__file__).resolve().parents[1]
-    proc = subprocess.run(
+    for diff_cmd in (
         ["git", "diff", "--", "src/flide_torchtpu/kernels/fork_attention.py"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert proc.stdout == "", f"fork_attention.py must remain 100% untouched! Diff:\n{proc.stdout}"
+        ["git", "diff", "main", "--", "src/flide_torchtpu/kernels/fork_attention.py"],
+    ):
+        proc = subprocess.run(
+            diff_cmd,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout == "", f"fork_attention.py must remain 100% untouched ({' '.join(diff_cmd)})! Diff:\n{proc.stdout}"
 
     monkeypatch.setenv("FLIDE_TPU_PREFIX_TREE", "0")
     bb1 = build_mini_backbone(seed=101)

@@ -672,7 +672,9 @@ def _gdn_tree_level_step_cpu(
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact CPU PyTorch tree-level GDN with read-only parent indexing, leaf skip_writeback, and snapshots."""
-    snap_every, _, mark_torch_dtype = _validate_tree_level_args(snapshot_every, mark_dtype)
+    snap_every, md, mark_torch_dtype = _validate_tree_level_args(snapshot_every, mark_dtype)
+    if md == "fp32" and rec_pool.dtype != torch.float32:
+        raise ValueError(f"mark_dtype='fp32' requires float32 rec_pool, got {rec_pool.dtype}")
     T, conv_dim = qkv.shape
     K = int(conv_weight.shape[-1])
     key_dim = n_kq * d_k
@@ -684,28 +686,40 @@ def _gdn_tree_level_step_cpu(
     if n_active <= 0:
         return out_buf, conv_pool, rec_pool
 
-    # Guard against writeback clobbering another active segment's read-only parent slot
-    active_reads: set[int] = set()
+    # Guard against writeback or snapshot clobbering any active segment's read-only parent slot
+    read_counts: dict[int, int] = {}
     for i in range(n_active):
         if int(seg_lens[i].item()) <= 0:
             continue
         r_idx = int(read_state_indices[i].item())
         if r_idx > 0:
-            active_reads.add(r_idx)
+            read_counts[r_idx] = read_counts.get(r_idx, 0) + 1
+
+    max_snaps = int(snapshot_slots.shape[1]) if (snap_every > 0 and snapshot_slots is not None) else 0
     for i in range(n_active):
         if int(seg_lens[i].item()) <= 0:
             continue
         skip_i = bool(skip_writeback[i].item()) if skip_writeback is not None else False
         w_idx = int(write_state_indices[i].item())
         r_idx = int(read_state_indices[i].item())
-        if not skip_i and w_idx > 0 and w_idx in active_reads and w_idx != r_idx:
-            raise ValueError(
-                f"write_state_indices[{i}]={w_idx} overlaps an active read_state_indices parent slot"
-            )
+        if not skip_i and w_idx > 0:
+            allowed_reads = 1 if w_idx == r_idx else 0
+            if read_counts.get(w_idx, 0) > allowed_reads:
+                raise ValueError(
+                    f"write_state_indices[{i}]={w_idx} overlaps an active read_state_indices parent slot"
+                )
+        if snap_every > 0 and max_snaps > 0:
+            for k in range(max_snaps):
+                snap_slot = int(snapshot_slots[i, k].item())
+                if snap_slot > 0:
+                    allowed_reads = 1 if snap_slot == r_idx else 0
+                    if read_counts.get(snap_slot, 0) > allowed_reads:
+                        raise ValueError(
+                            f"snapshot_slots[{i}, {k}]={snap_slot} overlaps an active read_state_indices parent slot"
+                        )
 
     zero_conv = torch.zeros(K - 1, conv_dim, dtype=torch.float32, device=qkv.device)
     zero_rec = torch.zeros(n_v, d_k, d_v, dtype=torch.float32, device=qkv.device)
-    max_snaps = int(snapshot_slots.shape[1]) if (snap_every > 0 and snapshot_slots is not None) else 0
 
     for i in range(n_active):
         slen = int(seg_lens[i].item())
@@ -793,6 +807,8 @@ def jax_gdn_tree_level_step_while(
     from jax import lax
 
     snap_every, md, _ = _validate_tree_level_args(snapshot_every, mark_dtype)
+    if md == "fp32" and rec_pool.dtype != jnp.float32:
+        raise ValueError(f"mark_dtype='fp32' requires float32 rec_pool, got {rec_pool.dtype}")
     mark_jnp_dtype = jnp.float32 if md == "fp32" else jnp.bfloat16
 
     CHUNK = 64
@@ -821,7 +837,7 @@ def jax_gdn_tree_level_step_while(
     lower_incl = idx_c[:, None] >= idx_c[None, :]
     eye_c = jnp.eye(CHUNK, dtype=jnp.float32)
 
-    has_snaps = snap_every > 0 and snapshot_slots is not None
+    has_snaps = snap_every > 0 and snapshot_slots is not None and int(snapshot_slots.shape[1]) > 0
     max_snaps = int(snapshot_slots.shape[1]) if has_snaps else 0
     snap_slots_arr = snapshot_slots if has_snaps else jnp.zeros((seg_lens.shape[0], 1), dtype=jnp.int32)
 
@@ -982,34 +998,54 @@ def _get_tpu_gdn_tree_level_op(
                 read_state_indices, write_state_indices, skip_writeback,
                 snapshot_slots, out_init,
             ):
-                del snapshot_slots, out_init
-                dist = jnp.array([0, 0, n_segs[0]], dtype=jnp.int32)
-                eff_write = jnp.where(skip_writeback, jnp.int32(0), write_state_indices)
-                kw: dict[str, Any] = {
-                    "qkv": qkv, "b": b, "a": a,
-                    "conv_weight": conv_weight, "conv_bias": None,
-                    "a_log": a_log, "dt_bias": dt_bias,
-                    "query_start_loc": seg_cu,
-                    "distribution": dist,
-                    "seq_lens": jnp.where(read_state_indices > 0, seg_lens + 1, seg_lens),
-                    "n_kq": n_kq, "n_v": n_v, "d_k": d_k, "d_v": d_v,
-                    "kernel_size": kernel_size, "zero_initialize_out": True,
-                }
-                if "states" in params:
-                    kw["states"] = (conv_pool, rec_pool)
-                else:
-                    kw["conv_state"] = conv_pool
-                    kw["recurrent_state"] = rec_pool
-                if "read_state_indices" in params:
-                    kw["read_state_indices"] = read_state_indices
-                    kw["write_state_indices"] = eff_write
-                else:
-                    kw["initial_state_indices"] = read_state_indices
-                    kw["output_state_indices"] = eff_write
-                if "skip_writeback" in params:
-                    kw["skip_writeback"] = skip_writeback
-                (cp_out, rp_out), out = fn(**kw)
-                return out.reshape(qkv.shape[0], n_v, d_v).astype(qkv.dtype), cp_out, rp_out
+                del snapshot_slots
+                from jax import lax
+
+                if mark_dtype == "fp32" and rec_pool.dtype != jnp.float32:
+                    raise ValueError(f"mark_dtype='fp32' requires float32 rec_pool, got {rec_pool.dtype}")
+
+                n_active = n_segs[0] if getattr(n_segs, "ndim", 0) > 0 else jnp.int32(n_segs)
+                out_base = out_init.astype(qkv.dtype)
+
+                def _run_v3(_):
+                    dist = jnp.array([0, 0, n_active], dtype=jnp.int32)
+                    eff_write = jnp.where(skip_writeback, jnp.int32(0), write_state_indices)
+                    kw: dict[str, Any] = {
+                        "qkv": qkv, "b": b, "a": a,
+                        "conv_weight": conv_weight, "conv_bias": None,
+                        "a_log": a_log, "dt_bias": dt_bias,
+                        "query_start_loc": seg_cu,
+                        "distribution": dist,
+                        "seq_lens": jnp.where((read_state_indices > 0) & (seg_lens > 0), seg_lens + 1, seg_lens),
+                        "n_kq": n_kq, "n_v": n_v, "d_k": d_k, "d_v": d_v,
+                        "kernel_size": kernel_size, "zero_initialize_out": True,
+                    }
+                    if "states" in params:
+                        kw["states"] = (conv_pool, rec_pool)
+                    else:
+                        kw["conv_state"] = conv_pool
+                        kw["recurrent_state"] = rec_pool
+                    if "read_state_indices" in params:
+                        kw["read_state_indices"] = read_state_indices
+                        kw["write_state_indices"] = eff_write
+                    else:
+                        kw["initial_state_indices"] = read_state_indices
+                        kw["output_state_indices"] = eff_write
+                    if "skip_writeback" in params:
+                        kw["skip_writeback"] = skip_writeback
+                    (cp_out, rp_out), out = fn(**kw)
+                    out_3d = out.reshape(qkv.shape[0], n_v, d_v).astype(qkv.dtype)
+                    tok_idx = jnp.arange(qkv.shape[0], dtype=jnp.int32)
+                    in_span = (tok_idx >= seg_cu[0]) & (tok_idx < seg_cu[n_active])
+                    merged_out = jnp.where(in_span[:, None, None], out_3d, out_base)
+                    return merged_out, cp_out, rp_out
+
+                return lax.cond(
+                    n_active > 0,
+                    _run_v3,
+                    lambda _: (out_base, conv_pool, rec_pool),
+                    None,
+                )
 
             core_fn = _jax_tree_v3
             op_name = f"pallas::flide_gdn_tree_v3_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}_{mark_dtype}"
@@ -1034,6 +1070,25 @@ def _get_tpu_gdn_tree_level_op(
             core_fn = _jax_tree_while
             op_name = f"pallas::flide_gdn_tree_while_{n_kq}_{n_v}_{d_k}_{d_v}_{kernel_size}_{snapshot_every}_{mark_dtype}"
 
+        core_fn.__annotations__ = {
+            "qkv": jax.Array,
+            "b": jax.Array,
+            "a": jax.Array,
+            "conv_weight": jax.Array,
+            "a_log": jax.Array,
+            "dt_bias": jax.Array,
+            "conv_pool": jax.Array,
+            "rec_pool": jax.Array,
+            "seg_cu": jax.Array,
+            "seg_lens": jax.Array,
+            "n_segs": jax.Array,
+            "read_state_indices": jax.Array,
+            "write_state_indices": jax.Array,
+            "skip_writeback": jax.Array,
+            "snapshot_slots": jax.Array,
+            "out_init": jax.Array,
+            "return": tuple[jax.Array, jax.Array, jax.Array],
+        }
         op = pallas.jax_op(op_name, core_fn)
 
         def _fake(qkv, b, a, conv_weight, a_log, dt_bias, conv_pool, rec_pool, *rest):
@@ -1082,6 +1137,8 @@ def gdn_tree_level_step(
     in `(conv_pool, rec_pool)` and skipping state writeback for leaf segments (`skip_writeback=True`).
     """
     snap_every, md, _ = _validate_tree_level_args(snapshot_every, mark_dtype)
+    if md == "fp32" and rec_pool.dtype != torch.float32:
+        raise ValueError(f"mark_dtype='fp32' requires float32 rec_pool, got {rec_pool.dtype}")
     if skip_writeback is None:
         skip_wb = (write_state_indices <= 0)
     else:
@@ -1089,11 +1146,19 @@ def gdn_tree_level_step(
 
     # Optional direct hook when a caller injects a state-indexed upstream v3 kernel
     if v3_fn is not None and has_vllm_torchtpu_gdn_state_indexed(v3_fn) and snap_every == 0:
+        n_active_val = int(n_segs.item()) if isinstance(n_segs, torch.Tensor) else int(n_segs)
+        out_base = (
+            torch.zeros(qkv.shape[0], n_v, d_v, dtype=qkv.dtype, device=qkv.device)
+            if out is None
+            else out
+        )
+        if n_active_val <= 0:
+            return out_base, conv_pool, rec_pool
         params = set(inspect.signature(v3_fn).parameters)
         n_active_t = (
             n_segs.to(device=qkv.device, dtype=torch.int32).reshape(1)
             if isinstance(n_segs, torch.Tensor)
-            else torch.tensor([int(n_segs)], dtype=torch.int32, device=qkv.device)
+            else torch.tensor([n_active_val], dtype=torch.int32, device=qkv.device)
         )
         eff_write = torch.where(skip_wb, torch.zeros_like(write_state_indices), write_state_indices)
         kw: dict[str, Any] = {
@@ -1101,7 +1166,7 @@ def gdn_tree_level_step(
             "conv_weight": conv_weight, "conv_bias": conv_bias,
             "a_log": a_log, "dt_bias": dt_bias,
             "query_start_loc": seg_cu,
-            "seq_lens": torch.where(read_state_indices > 0, seg_lens + 1, seg_lens),
+            "seq_lens": torch.where((read_state_indices > 0) & (seg_lens > 0), seg_lens + 1, seg_lens),
             "n_kq": n_kq, "n_v": n_v, "d_k": d_k, "d_v": d_v,
             "kernel_size": int(conv_weight.shape[-1]),
             "n_segs": n_active_t,
@@ -1120,7 +1185,11 @@ def gdn_tree_level_step(
         if "skip_writeback" in params:
             kw["skip_writeback"] = skip_wb
         (cp_out, rp_out), y_out = v3_fn(**kw)
-        return y_out, cp_out, rp_out
+        y_3d = y_out.reshape(qkv.shape[0], n_v, d_v).to(out_base.dtype)
+        tok_idx = torch.arange(qkv.shape[0], device=qkv.device, dtype=torch.int32)
+        in_span = (tok_idx >= seg_cu[0]) & (tok_idx < seg_cu[n_active_val])
+        merged = torch.where(in_span[:, None, None], y_3d, out_base)
+        return merged, cp_out, rp_out
 
     if is_tpu_device(qkv.device):
         if conv_bias is not None:
@@ -1176,6 +1245,7 @@ def gdn_tree_forward(
     conv_pool: torch.Tensor | None = None,
     rec_pool: torch.Tensor | None = None,
     mark_dtype: str = "fp32",
+    v3_fn: Callable | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Execute a multi-level prefix tree (e.g. L0 root -> L1 docs -> L2 leaf branches) over shared state pools.
 
@@ -1183,6 +1253,8 @@ def gdn_tree_forward(
     highest referenced non-leaf/snapshot slot (`max_slot + 1`, slot 0 = zero/dump), never `B_MAX=256`.
     """
     _, md, mark_torch_dtype = _validate_tree_level_args(0, mark_dtype)
+    if rec_pool is not None and md == "fp32" and rec_pool.dtype != torch.float32:
+        raise ValueError(f"mark_dtype='fp32' requires float32 rec_pool, got {rec_pool.dtype}")
     T, conv_dim = qkv.shape
     K = int(conv_weight.shape[-1])
 
@@ -1219,5 +1291,6 @@ def gdn_tree_forward(
             snapshot_slots=lvl.snapshot_slots,
             mark_dtype=md,
             out=out_buf,
+            v3_fn=v3_fn,
         )
     return out_buf, conv_pool, rec_pool

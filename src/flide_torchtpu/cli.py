@@ -620,6 +620,7 @@ def _serve_dist(argv: list[str]) -> None:
             dtype=args.dtype,
             backbone_options=bb_opts,
             capture=not args.no_compile,
+            batch_invariant=prefix_tree_opts["batch_invariant"],
             **fmt_opts,
         )
         batcher = Batcher(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)

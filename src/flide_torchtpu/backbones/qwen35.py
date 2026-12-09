@@ -271,7 +271,13 @@ class Qwen35Tpu(_FlideBackbone):
             )
         self.fp8 = False
         self._graphs = None
-        self.batch_invariant = bool(batch_invariant)
+        flide_batch_inv = False
+        try:
+            from flide import settings as flide_settings
+            flide_batch_inv = bool(getattr(flide_settings, "batch_invariant", False))
+        except ImportError:
+            pass
+        self.batch_invariant = bool(batch_invariant) or flide_batch_inv
         self.experimental_prefix_tree = (
             is_prefix_tree_enabled() if experimental_prefix_tree is None else bool(experimental_prefix_tree)
         )

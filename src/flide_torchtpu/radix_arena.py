@@ -162,7 +162,7 @@ def _normalize_tokens(tokens: Sequence[int] | np.ndarray | torch.Tensor) -> np.n
     return np.ascontiguousarray(arr, dtype=np.int32)
 
 
-@dataclass
+@dataclass(eq=False)
 class RadixNode:
     """Patricia-compressed radix edge holding `k >= 1` contiguous 128-token blocks."""
 
@@ -249,6 +249,8 @@ class StepPlan:
     read_mark_slots: np.ndarray  # [n_read_marks] int32, 0 = fresh zero
     evicted_pages: np.ndarray    # [n_evicted_pages] int32
     evicted_marks: np.ndarray    # [n_evicted_marks] int32
+    page_ops: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32))
+    mark_ops: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32))
 
     def as_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return compact `(page_table, write_pages, mark_slots)` int32 arrays."""
@@ -263,6 +265,8 @@ class StepPlan:
             self.read_mark_slots,
             self.evicted_pages,
             self.evicted_marks,
+            self.page_ops,
+            self.mark_ops,
         )
         header = np.array(
             [self.step_id, self.generation, *(int(a.size) for a in arrays)],
@@ -274,14 +278,14 @@ class StepPlan:
     def from_flat_int32(cls, flat: np.ndarray) -> "StepPlan":
         """Unpack a flat `int32` vector produced by `to_flat_int32()`."""
         arr = np.ascontiguousarray(flat, dtype=np.int32).ravel()
-        if arr.size < 8:
-            raise ValueError(f"Corrupt StepPlan buffer: length {arr.size} < 8")
+        if arr.size < 10:
+            raise ValueError(f"Corrupt StepPlan buffer: length {arr.size} < 10")
         step_id = int(arr[0])
         generation = int(arr[1])
-        lengths = [int(x) for x in arr[2:8]]
-        if any(n < 0 for n in lengths) or 8 + sum(lengths) != arr.size:
+        lengths = [int(x) for x in arr[2:10]]
+        if any(n < 0 for n in lengths) or 10 + sum(lengths) != arr.size:
             raise ValueError(f"Corrupt StepPlan buffer: header lengths {lengths} vs size {arr.size}")
-        off = 8
+        off = 10
         parts: list[np.ndarray] = []
         for n in lengths:
             parts.append(arr[off : off + n].copy())
@@ -295,6 +299,8 @@ class StepPlan:
             read_mark_slots=parts[3],
             evicted_pages=parts[4],
             evicted_marks=parts[5],
+            page_ops=parts[6],
+            mark_ops=parts[7],
         )
 
 
@@ -492,9 +498,11 @@ class TPURadixKVArena:
         self._leases: dict[int, PinLease] = {}
         self._lease_nodes: dict[int, set[int]] = {}
 
-        # Pending evictions since last `export_step_plan()`
+        # Pending evictions & chronological slot op-log (+id=alloc, -id=evict) since last `export_step_plan()`
         self._pending_evicted_pages: list[int] = []
         self._pending_evicted_marks: list[int] = []
+        self._pending_page_ops: list[int] = []
+        self._pending_mark_ops: list[int] = []
 
         # Telemetry
         self.hits: int = 0
@@ -669,6 +677,7 @@ class TPURadixKVArena:
             self._free_pages.append(pid)
             freed_pages.append(pid)
             self._pending_evicted_pages.append(pid)
+            self._pending_page_ops.append(-pid)
 
         freed_marks: list[int] = []
         for ms in victim.mark_slots:
@@ -678,6 +687,7 @@ class TPURadixKVArena:
                 self._free_marks.append(ms)
                 freed_marks.append(ms)
                 self._pending_evicted_marks.append(ms)
+                self._pending_mark_ops.append(-ms)
 
         self.evictions += 1
 
@@ -723,6 +733,7 @@ class TPURadixKVArena:
             pid = self._free_pages.popleft()
             assert 1 <= pid <= self.max_pages
             self._allocated_pages.add(pid)
+            self._pending_page_ops.append(pid)
             out.append(pid)
         return out
 
@@ -732,6 +743,7 @@ class TPURadixKVArena:
             ms = self._free_marks.popleft()
             assert 1 <= ms <= self.max_marks
             self._allocated_marks.add(ms)
+            self._pending_mark_ops.append(ms)
             out.append(ms)
         return out
 
@@ -1147,6 +1159,41 @@ class TPURadixKVArena:
         if lo < 0 or hi > self.max_marks:
             raise IndexError(f"{name} contains out-of-bounds mark index [{lo}, {hi}] (max_marks={self.max_marks})")
 
+    def _validate_slot_ops(self, arr: np.ndarray, max_slot: int, name: str) -> None:
+        if arr.size == 0:
+            return
+        abs_arr = np.abs(arr.astype(np.int64))
+        lo, hi = int(abs_arr.min()), int(abs_arr.max())
+        if lo < 1 or hi > max_slot:
+            raise IndexError(f"{name} contains out-of-bounds slot op magnitude [{lo}, {hi}] (max={max_slot})")
+
+    @staticmethod
+    def _apply_slot_ops(
+        ops: np.ndarray,
+        free_q: deque[int],
+        alloc_set: set[int],
+        kind: str,
+    ) -> None:
+        for op in ops.tolist():
+            if op > 0:
+                slot = op
+                if slot in alloc_set:
+                    raise ValueError(f"StepPlan {kind}_ops attempted to allocate already-allocated slot {slot}")
+                if free_q and free_q[0] == slot:
+                    free_q.popleft()
+                else:
+                    try:
+                        free_q.remove(slot)
+                    except ValueError as exc:
+                        raise ValueError(f"StepPlan {kind}_ops slot {slot} missing from free list") from exc
+                alloc_set.add(slot)
+            else:
+                slot = -op
+                if slot not in alloc_set:
+                    raise ValueError(f"StepPlan {kind}_ops attempted to evict unallocated slot {slot}")
+                alloc_set.remove(slot)
+                free_q.append(slot)
+
     def export_step_plan(
         self,
         *,
@@ -1170,6 +1217,8 @@ class TPURadixKVArena:
         rms = np.ascontiguousarray(np.asarray(read_mark_slots, dtype=np.int32).ravel())
         ev_p = np.ascontiguousarray(np.asarray(self._pending_evicted_pages, dtype=np.int32))
         ev_m = np.ascontiguousarray(np.asarray(self._pending_evicted_marks, dtype=np.int32))
+        p_ops = np.ascontiguousarray(np.asarray(self._pending_page_ops, dtype=np.int32))
+        m_ops = np.ascontiguousarray(np.asarray(self._pending_mark_ops, dtype=np.int32))
 
         self._validate_page_indices(pt, "page_table")
         self._validate_page_indices(wp, "write_pages")
@@ -1177,10 +1226,14 @@ class TPURadixKVArena:
         self._validate_mark_indices(ms, "mark_slots")
         self._validate_mark_indices(rms, "read_mark_slots")
         self._validate_mark_indices(ev_m, "evicted_marks")
+        self._validate_slot_ops(p_ops, self.max_pages, "page_ops")
+        self._validate_slot_ops(m_ops, self.max_marks, "mark_ops")
 
         self.step_id += 1
         self._pending_evicted_pages.clear()
         self._pending_evicted_marks.clear()
+        self._pending_page_ops.clear()
+        self._pending_mark_ops.clear()
 
         return StepPlan(
             step_id=self.step_id,
@@ -1191,6 +1244,8 @@ class TPURadixKVArena:
             read_mark_slots=rms,
             evicted_pages=ev_p,
             evicted_marks=ev_m,
+            page_ops=p_ops,
+            mark_ops=m_ops,
         )
 
     def apply_step_plan(self, plan: StepPlan) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1198,11 +1253,13 @@ class TPURadixKVArena:
 
         Returns `(page_table, write_pages, mark_slots)` as `int32` arrays.
         """
-        if plan.generation > self.generation:
-            self.generation = plan.generation
-            self._init_runtime_state()
-        elif plan.generation < self.generation:
+        if plan.generation < self.generation:
             raise ValueError(f"Stale StepPlan generation {plan.generation} < current {self.generation}")
+        if plan.generation == self.generation and plan.step_id <= self.step_id:
+            raise ValueError(
+                f"Non-monotonic StepPlan step_id {plan.step_id} <= current {self.step_id} "
+                f"(generation={self.generation})"
+            )
 
         self._validate_page_indices(plan.page_table, "page_table")
         self._validate_page_indices(plan.write_pages, "write_pages")
@@ -1210,27 +1267,39 @@ class TPURadixKVArena:
         self._validate_mark_indices(plan.mark_slots, "mark_slots")
         self._validate_mark_indices(plan.read_mark_slots, "read_mark_slots")
         self._validate_mark_indices(plan.evicted_marks, "evicted_marks")
+        self._validate_slot_ops(plan.page_ops, self.max_pages, "page_ops")
+        self._validate_slot_ops(plan.mark_ops, self.max_marks, "mark_ops")
 
-        # Synchronize slot ownership with Rank 0
-        for pid in plan.evicted_pages.tolist():
-            if pid != DUMP_PAGE_IDX and pid in self._allocated_pages:
-                self._allocated_pages.remove(pid)
-                self._free_pages.append(pid)
-        for ms in plan.evicted_marks.tolist():
-            if ms != DUMP_MARK_IDX and ms in self._allocated_marks:
-                self._allocated_marks.remove(ms)
-                self._free_marks.append(ms)
+        if plan.generation > self.generation:
+            self.generation = plan.generation
+            self._init_runtime_state()
 
-        if plan.write_pages.size > 0:
-            to_reserve_p = {int(p) for p in plan.write_pages.tolist() if p != DUMP_PAGE_IDX}
-            if to_reserve_p:
-                self._free_pages = deque(p for p in self._free_pages if p not in to_reserve_p)
-                self._allocated_pages.update(to_reserve_p)
-        if plan.mark_slots.size > 0:
-            to_reserve_m = {int(m) for m in plan.mark_slots.tolist() if m != DUMP_MARK_IDX}
-            if to_reserve_m:
-                self._free_marks = deque(m for m in self._free_marks if m not in to_reserve_m)
-                self._allocated_marks.update(to_reserve_m)
+        # Synchronize slot ownership with Rank 0 via exact chronological op-log when present
+        if plan.page_ops.size > 0:
+            self._apply_slot_ops(plan.page_ops, self._free_pages, self._allocated_pages, "page")
+        else:
+            for pid in plan.evicted_pages.tolist():
+                if pid != DUMP_PAGE_IDX and pid in self._allocated_pages:
+                    self._allocated_pages.remove(pid)
+                    self._free_pages.append(pid)
+            if plan.write_pages.size > 0:
+                to_reserve_p = {int(p) for p in plan.write_pages.tolist() if p != DUMP_PAGE_IDX}
+                if to_reserve_p:
+                    self._free_pages = deque(p for p in self._free_pages if p not in to_reserve_p)
+                    self._allocated_pages.update(to_reserve_p)
+
+        if plan.mark_ops.size > 0:
+            self._apply_slot_ops(plan.mark_ops, self._free_marks, self._allocated_marks, "mark")
+        else:
+            for ms in plan.evicted_marks.tolist():
+                if ms != DUMP_MARK_IDX and ms in self._allocated_marks:
+                    self._allocated_marks.remove(ms)
+                    self._free_marks.append(ms)
+            if plan.mark_slots.size > 0:
+                to_reserve_m = {int(m) for m in plan.mark_slots.tolist() if m != DUMP_MARK_IDX}
+                if to_reserve_m:
+                    self._free_marks = deque(m for m in self._free_marks if m not in to_reserve_m)
+                    self._allocated_marks.update(to_reserve_m)
 
         self.step_id = int(plan.step_id)
         return plan.as_arrays()
@@ -1246,6 +1315,7 @@ class TPURadixKVArena:
         assert len(self._allocated_pages) + len(self._free_pages) == self.max_pages
         assert len(self._allocated_marks) + len(self._free_marks) == self.max_marks
         assert self.used_bytes <= self.budget_bytes
+        assert self._protected_bytes == sum(self._node_bytes(nd) for nd in self._protected.values())
         # Leaf-only SLRU invariant
         for nid, nd in self._probation.items():
             assert nd.is_leaf and nd is not self._root and nid not in self._protected

@@ -22,7 +22,6 @@ All JAX / Pallas TPU imports are guarded lazily so CPU-only tests import cleanly
 """
 from __future__ import annotations
 
-import functools
 import logging
 import os
 import threading
@@ -83,6 +82,8 @@ def _validate_paged_shapes(
     if len(k_pool_shape) != 4 or k_pool_shape != v_pool_shape:
         raise ValueError(f"k_pool/v_pool must match shape [H_kv, max_pages+1, 128, D], got {k_pool_shape} vs {v_pool_shape}")
     T, hq, d = q_shape
+    if T < 1:
+        raise ValueError(f"q sequence length T must be >= 1, got {T}")
     hkv, pool_slots, page_sz, dk = k_pool_shape
     if page_sz != TPU_PAGE:
         raise ValueError(f"Expected TPU_PAGE={TPU_PAGE} in k_pool dim 2, got {page_sz}")
@@ -338,6 +339,20 @@ def _paged_3span_ref_torch(
     return out.to(q.dtype)
 
 
+def _sanitize_page_table_jax(page_table, max_pages: int):
+    """Validate concrete JAX page_table bounds and clamp traced values into [0, max_pages] (OOB -> dump page 0)."""
+    import jax
+    import jax.numpy as jnp
+
+    pt_i = page_table.astype(jnp.int32)
+    if not isinstance(pt_i, jax.core.Tracer):
+        lo = int(jnp.min(pt_i))
+        hi = int(jnp.max(pt_i))
+        if lo < 0 or hi > max_pages:
+            raise IndexError(f"page_table contains out-of-bounds page index [{lo}, {hi}] (max_pages={max_pages})")
+    return jnp.where((pt_i >= 0) & (pt_i <= max_pages), pt_i, jnp.int32(DUMP_PAGE_IDX))
+
+
 def _paged_3span_ref_jax(
     q,
     k_pool,
@@ -351,7 +366,7 @@ def _paged_3span_ref_jax(
     import jax.numpy as jnp
     from jax import lax
 
-    T, hq, hkv, d, _, max_logical_pages = _validate_paged_shapes(
+    T, hq, hkv, d, max_pages, max_logical_pages = _validate_paged_shapes(
         tuple(q.shape), tuple(k_pool.shape), tuple(v_pool.shape), tuple(page_table.shape), tuple(ranges.shape)
     )
     groups = hq // hkv
@@ -359,7 +374,8 @@ def _paged_3span_ref_jax(
     block_k = pages_per_compute_block * TPU_PAGE
     nk = (max_logical_pages + pages_per_compute_block - 1) // pages_per_compute_block
     pad_p = nk * pages_per_compute_block - max_logical_pages
-    pt_pad = jnp.pad(page_table.astype(jnp.int32), (0, pad_p), constant_values=DUMP_PAGE_IDX) if pad_p else page_table.astype(jnp.int32)
+    pt_safe = _sanitize_page_table_jax(page_table, max_pages)
+    pt_pad = jnp.pad(pt_safe, (0, pad_p), constant_values=DUMP_PAGE_IDX) if pad_p else pt_safe
     pt_2d = pt_pad.reshape(nk, pages_per_compute_block)
 
     q_f = (q.astype(jnp.float32) * float(scaling)).reshape(T, hkv, groups, d)
@@ -559,8 +575,9 @@ def paged_3span_attention_pallas(
     # Layout: q_g [Hkv, groups, tp_q, dp]
     q_g = jnp.transpose(q_p.reshape(tp_q, hkv, groups, dp), (1, 2, 0, 3))
     ranges_p = jnp.pad(ranges.astype(jnp.int32), ((0, 0), (0, pad_q))) if pad_q else ranges.astype(jnp.int32)
+    pt_safe = _sanitize_page_table_jax(page_table, max_pages)
     blk_mask, pt_2d = build_paged_3span_plan_jax(
-        ranges_p, page_table, block_q=block_q, pages_per_compute_block=ppb
+        ranges_p, pt_safe, block_q=block_q, pages_per_compute_block=ppb
     )
     nk = int(pt_2d.shape[0])
 
@@ -769,20 +786,32 @@ def get_tpu_paged_3span_attn_op(
         if key in _PAGED_ATTN_OPS:
             return _PAGED_ATTN_OPS[key]
 
+        import jax
         from torch_tpu._internal import pallas as tpallas
 
-        def _core(q, k_pool, v_pool, page_table, ranges, *, _scaling, _bq, _ppb):
+        _scaling = float(scaling)
+        _bq = block_q
+        _ppb = pages_per_compute_block
+
+        def _core(q, k_pool, v_pool, page_table, ranges):
             return paged_3span_attention_pallas(
                 q, k_pool, v_pool, page_table, ranges, _scaling,
                 block_q=_bq, pages_per_compute_block=_ppb,
             )
 
-        wrapped = functools.partial(_core, _scaling=float(scaling), _bq=block_q, _ppb=pages_per_compute_block)
+        _core.__annotations__ = {
+            "q": jax.Array,
+            "k_pool": jax.Array,
+            "v_pool": jax.Array,
+            "page_table": jax.Array,
+            "ranges": jax.Array,
+            "return": jax.Array,
+        }
         stag = _scaling_tag(scaling)
         ppb_tag = "auto" if pages_per_compute_block is None else str(pages_per_compute_block)
         op = tpallas.jax_op(
             f"pallas::flide_paged_3span_attn_{hq}_{hkv}_{head_dim}_{block_q}_{ppb_tag}_{stag}",
-            wrapped,
+            _core,
         )
 
         def _fake(q, k_pool, v_pool, page_table, ranges):
