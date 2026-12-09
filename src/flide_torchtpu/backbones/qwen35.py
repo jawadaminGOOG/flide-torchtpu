@@ -19,6 +19,7 @@ from ..kernels.fp8 import TpuFp8Weight, mm
 from ..kernels.gdn import gdn_flat_two_pass, get_tpu_gdn_op
 from ..kernels.pointwise import add_rms, gate_out, gated_rms, qk_norm_rope, rms_norm, swiglu
 from ..loader import load_qwen35_weights
+from ..radix_arena import TPURadixKVArena, is_prefix_tree_enabled, resolve_session_mark_dtype
 
 log = logging.getLogger("flide_torchtpu.qwen35")
 
@@ -233,6 +234,11 @@ class Qwen35Tpu(_FlideBackbone):
         tp_size: int | None = None,
         tp_group: Any = None,
         sharded_embed: bool = False,
+        experimental_prefix_tree: bool | None = None,
+        session_mark_dtype: str | None = None,
+        batch_invariant: bool = False,
+        radix_budget_bytes: int | None = None,
+        radix_max_pages: int | None = None,
         **_,
     ):
         self.causal_lm = causal_lm
@@ -265,6 +271,16 @@ class Qwen35Tpu(_FlideBackbone):
             )
         self.fp8 = False
         self._graphs = None
+        self.batch_invariant = bool(batch_invariant)
+        self.experimental_prefix_tree = (
+            is_prefix_tree_enabled() if experimental_prefix_tree is None else bool(experimental_prefix_tree)
+        )
+        self.session_mark_dtype = resolve_session_mark_dtype(
+            session_mark_dtype, batch_invariant=self.batch_invariant
+        )
+        self._radix_budget_bytes = radix_budget_bytes
+        self._radix_max_pages = radix_max_pages
+        self.radix_arena: TPURadixKVArena | None = None
 
         self._prepare_weights(fp8_store=fp8_store, quantize=quantize)
 
@@ -363,6 +379,57 @@ class Qwen35Tpu(_FlideBackbone):
         if head is None:
             raise ValueError("this checkpoint has no output head")
         return head.weight, getattr(head, "bias", None)
+
+    def init_radix_arena(
+        self,
+        *,
+        max_pages: int | None = None,
+        budget_bytes: int | None = None,
+        max_marks: int | None = None,
+        allocate_buffers: bool = True,
+    ) -> TPURadixKVArena:
+        """Create and attach an opt-in `TPURadixKVArena` sized for this backbone's layers."""
+        if not self.experimental_prefix_tree:
+            raise RuntimeError(
+                "Experimental prefix tree is disabled; set FLIDE_TPU_PREFIX_TREE=1 or "
+                "pass experimental_prefix_tree=True"
+            )
+        attn_layers = [w for lt, w in zip(self.layer_types, self._w) if lt != "linear_attention"]
+        gdn_layers = [w for lt, w in zip(self.layer_types, self._w) if lt == "linear_attention"]
+        if not attn_layers:
+            raise ValueError("Cannot initialize TPURadixKVArena: backbone has no full-attention layers")
+        _, nkv, hd = attn_layers[0]["heads"]
+        gdn_kw: dict[str, Any] = {}
+        if gdn_layers:
+            n_kq, n_v, d_k, d_v, kd, vd = gdn_layers[0]["gdn_dims"]
+            del n_kq
+            gdn_kw = {
+                "num_gdn_layers": len(gdn_layers),
+                "gdn_num_v_heads": n_v,
+                "gdn_head_k_dim": d_k,
+                "gdn_head_v_dim": d_v,
+                "gdn_conv_dim": 2 * kd + vd,
+                "gdn_conv_kernel": int(gdn_layers[0]["conv_w"].shape[-1]),
+            }
+        eff_max_pages = max_pages if max_pages is not None else self._radix_max_pages
+        eff_budget = budget_bytes if budget_bytes is not None else self._radix_budget_bytes
+        if eff_max_pages is None and eff_budget is None:
+            eff_max_pages = 256
+        self.radix_arena = TPURadixKVArena(
+            num_attn_layers=len(attn_layers),
+            num_kv_heads=nkv,
+            head_dim=hd,
+            max_pages=eff_max_pages,
+            budget_bytes=eff_budget,
+            kv_dtype=self.dtype,
+            max_marks=max_marks,
+            mark_dtype=self.session_mark_dtype,
+            batch_invariant=self.batch_invariant,
+            device=self.device,
+            allocate_buffers=allocate_buffers,
+            **gdn_kw,
+        )
+        return self.radix_arena
 
     def request_graphs(self):
         if not self.compile_graphs:

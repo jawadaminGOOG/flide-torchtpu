@@ -33,6 +33,7 @@ from .device import (
     resolve_device,
     synchronize,
 )
+from .radix_arena import is_prefix_tree_enabled, resolve_session_mark_dtype
 
 log = logging.getLogger("flide_torchtpu.cli")
 
@@ -430,6 +431,60 @@ def _init_tp_subgroups(layout: TpDpLayout) -> Any:
     return groups[layout.dp_idx]
 
 
+def build_serve_dist_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for `flide-tpu serve-dist`."""
+    ap = argparse.ArgumentParser(prog="flide-tpu serve-dist")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--format", default=None)
+    ap.add_argument("--format-arg", action="append", default=None)
+    ap.add_argument("--name", default=None)
+    ap.add_argument("--device", default="tpu")
+    ap.add_argument("--dtype", default="bfloat16")
+    ap.add_argument("--quantize", default=None, choices=["fp8"])
+    ap.add_argument("--tp", type=int, default=1)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--base-port", type=int, default=8008)
+    ap.add_argument("--planners", type=int, default=4)
+    ap.add_argument("--batch-window-ms", type=float, default=0.0)
+    ap.add_argument("--gather-ms", type=float, default=None)
+    ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument(
+        "--experimental-prefix-tree",
+        action="store_true",
+        default=False,
+        help="Opt into experimental 128-token TPU Patricia radix KV/GDN prefix tree (default: off).",
+    )
+    ap.add_argument(
+        "--session-mark-dtype",
+        default=None,
+        choices=["fp32", "bf16"],
+        help="GDN recurrent state mark dtype ('fp32' default; 'bf16' refused when --batch-invariant is set).",
+    )
+    ap.add_argument(
+        "--batch-invariant",
+        action="store_true",
+        default=False,
+        help="Enforce batch-invariant numerics (refuses --session-mark-dtype bf16).",
+    )
+    return ap
+
+
+def resolve_prefix_tree_cli_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve and validate opt-in prefix-tree + session-mark-dtype CLI flags."""
+    batch_inv = bool(getattr(args, "batch_invariant", False))
+    mark_dtype = resolve_session_mark_dtype(
+        getattr(args, "session_mark_dtype", None),
+        batch_invariant=batch_inv,
+    )
+    enabled = bool(getattr(args, "experimental_prefix_tree", False) or is_prefix_tree_enabled())
+    opts: dict[str, Any] = {
+        "experimental_prefix_tree": enabled,
+        "session_mark_dtype": mark_dtype,
+        "batch_invariant": batch_inv,
+    }
+    return opts
+
+
 def _serve_dist(argv: list[str]) -> None:
     """Serve Flide on TorchTPU under `torch.distributed.run` (supports `TP=1 DP=N`, `TP=N DP=1`, and `TPxDP`)."""
     import torch
@@ -447,22 +502,12 @@ def _serve_dist(argv: list[str]) -> None:
 
     pack = import_flide_pack()
 
-    ap = argparse.ArgumentParser(prog="flide-tpu serve-dist")
-    ap.add_argument("--model", required=True)
-    ap.add_argument("--format", default=None)
-    ap.add_argument("--format-arg", action="append", default=None)
-    ap.add_argument("--name", default=None)
-    ap.add_argument("--device", default="tpu")
-    ap.add_argument("--dtype", default="bfloat16")
-    ap.add_argument("--quantize", default=None, choices=["fp8"])
-    ap.add_argument("--tp", type=int, default=1)
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--base-port", type=int, default=8008)
-    ap.add_argument("--planners", type=int, default=4)
-    ap.add_argument("--batch-window-ms", type=float, default=0.0)
-    ap.add_argument("--gather-ms", type=float, default=None)
-    ap.add_argument("--no-compile", action="store_true")
+    ap = build_serve_dist_parser()
     args = ap.parse_args(argv)
+    try:
+        prefix_tree_opts = resolve_prefix_tree_cli_options(args)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
@@ -498,6 +543,12 @@ def _serve_dist(argv: list[str]) -> None:
         family = formats.detect(model_dir, cfg, args.format)
         fmt_opts = _family_options(family, parse_kv(args.format_arg))
         bb_opts = {"cuda_graphs": not args.no_compile, "quantize": args.quantize}
+        if (
+            prefix_tree_opts["experimental_prefix_tree"]
+            or args.session_mark_dtype is not None
+            or prefix_tree_opts["batch_invariant"]
+        ):
+            bb_opts.update(prefix_tree_opts)
 
         if tp_size > 1 and layout.local_rank > 0:
             assert link is not None
@@ -590,12 +641,57 @@ def _serve_dist(argv: list[str]) -> None:
             dist.destroy_process_group()
 
 
+def _extract_tpu_prefix_tree_flags(argv: list[str]) -> tuple[list[str], dict[str, Any]]:
+    """Strip and validate TPU-specific prefix-tree CLI flags for `flide-tpu serve/verify/run`."""
+    remaining: list[str] = []
+    prefix_flag = False
+    mark_dtype: str | None = None
+    batch_inv = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--experimental-prefix-tree":
+            prefix_flag = True
+            i += 1
+        elif tok == "--session-mark-dtype":
+            if i + 1 >= len(argv):
+                raise SystemExit("--session-mark-dtype requires a value ('fp32' or 'bf16')")
+            mark_dtype = argv[i + 1]
+            i += 2
+        elif tok.startswith("--session-mark-dtype="):
+            mark_dtype = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--batch-invariant":
+            batch_inv = True
+            remaining.append(tok)
+            i += 1
+        else:
+            remaining.append(tok)
+            i += 1
+    try:
+        resolved_dtype = resolve_session_mark_dtype(mark_dtype, batch_invariant=batch_inv)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    return remaining, {
+        "experimental_prefix_tree": bool(prefix_flag or is_prefix_tree_enabled()),
+        "session_mark_dtype": resolved_dtype,
+        "batch_invariant": batch_inv,
+        "explicit_prefix_flag": prefix_flag,
+        "explicit_mark_dtype": mark_dtype is not None,
+    }
+
+
 def main(argv: list[str] | None = None) -> None:
     install_flide_tpu_shims()
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "serve-dist":
         _serve_dist(args[1:])
         return
+    args, pt_opts = _extract_tpu_prefix_tree_flags(args)
+    if pt_opts["explicit_prefix_flag"]:
+        os.environ["FLIDE_TPU_PREFIX_TREE"] = "1"
+    if pt_opts["explicit_mark_dtype"]:
+        os.environ["FLIDE_TPU_SESSION_MARK_DTYPE"] = pt_opts["session_mark_dtype"]
     # Default --device to tpu:0 for serve/verify/run when caller omitted --device
     if args and args[0] in ("serve", "verify", "run") and "--device" not in args:
         args.extend(["--device", "tpu:0"])

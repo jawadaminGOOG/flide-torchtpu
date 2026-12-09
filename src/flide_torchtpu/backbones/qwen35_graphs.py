@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from ..device import configure_dynamo_for_tpu, is_tpu_device, synchronize
+from ..radix_arena import is_prefix_tree_enabled
 
 log = logging.getLogger("flide_torchtpu.graphs")
 
@@ -65,6 +66,7 @@ class TpuRequestGraphs:
         p_max: int | None = None,
         b_max: int | None = None,
         r_max: int | None = None,
+        experimental_prefix_tree: bool | None = None,
     ):
         self.bb = bb
         self.device = bb.device
@@ -73,6 +75,12 @@ class TpuRequestGraphs:
         self.p_max = p_max if p_max is not None else _parse_pos_int_env("FLIDE_TPU_P_MAX", P_MAX)
         self.b_max = b_max if b_max is not None else _parse_pos_int_env("FLIDE_TPU_B_MAX", B_MAX)
         self.r_max = r_max if r_max is not None else _parse_pos_int_env("FLIDE_TPU_R_MAX", R_MAX)
+        if experimental_prefix_tree is not None:
+            self.experimental_prefix_tree = bool(experimental_prefix_tree)
+        elif hasattr(bb, "experimental_prefix_tree"):
+            self.experimental_prefix_tree = bool(bb.experimental_prefix_tree)
+        else:
+            self.experimental_prefix_tree = is_prefix_tree_enabled()
         self.graphs: dict[tuple[str, int], Any] = {}
         self.failed: set[tuple[str, int]] = set()
         self._compiled_fn = None
@@ -82,6 +90,13 @@ class TpuRequestGraphs:
             self._compiled_fn = torch.compile(self._forward_step, backend="tpu", dynamic=False)
         else:
             self._compiled_fn = self._forward_step
+
+    @property
+    def radix_arena(self):
+        """Return attached `TPURadixKVArena` when opt-in prefix tree mode is active, else `None`."""
+        if not self.experimental_prefix_tree:
+            return None
+        return getattr(self.bb, "radix_arena", None)
 
     def _forward_step(
         self,

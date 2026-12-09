@@ -1,0 +1,858 @@
+"""Comprehensive CPU unit tests for Workstreams 2A, 2B, and 2C (TPU 128-token prefix tree)."""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from flide_torchtpu.backbones.qwen35 import Qwen35Tpu
+from flide_torchtpu.backbones.qwen35_graphs import TpuRequestGraphs
+from flide_torchtpu.cli import (
+    _extract_tpu_prefix_tree_flags,
+    build_serve_dist_parser,
+    resolve_prefix_tree_cli_options,
+)
+from flide_torchtpu.kernels.fork_attention_paged import (
+    build_paged_3span_plan_jax,
+    build_paged_3span_plan_np,
+    paged_3span_attention,
+    paged_3span_attention_ref,
+    select_pages_per_compute_block,
+)
+from flide_torchtpu.kernels.gdn import (
+    GdnTreeLevelSpec,
+    _gdn_flat_two_pass_cpu,
+    gdn_tree_forward,
+    gdn_tree_level_step,
+    has_vllm_torchtpu_gdn_state_indexed,
+    jax_gdn_tree_level_step_while,
+)
+from flide_torchtpu.radix_arena import (
+    DUMP_MARK_IDX,
+    DUMP_PAGE_IDX,
+    TPU_PAGE,
+    StepPlan,
+    TPURadixKVArena,
+    hash_page_block,
+    is_prefix_tree_enabled,
+    resolve_session_mark_dtype,
+)
+from tests.test_flat_graphs import _MiniQwen35CausalLM, build_mini_backbone
+
+
+# ---------------------------------------------------------------------------
+# Workstream 2A: TPURadixKVArena & opt-in flag wiring
+# ---------------------------------------------------------------------------
+
+
+def _make_block(seed_val: int, length: int = TPU_PAGE) -> np.ndarray:
+    return np.arange(seed_val * 1000, seed_val * 1000 + length, dtype=np.int32)
+
+
+def test_arena_page128_alignment_remainders_and_dump_page_reservation():
+    """TPU_PAGE=128 alignment, 0..127 remainders, static pool shapes, and index-0 dump reservation."""
+    assert TPU_PAGE == 128
+    arena = TPURadixKVArena(
+        num_attn_layers=2,
+        num_kv_heads=4,
+        head_dim=16,
+        max_pages=8,
+        kv_dtype=torch.bfloat16,
+        num_gdn_layers=2,
+        gdn_num_v_heads=4,
+        gdn_head_k_dim=8,
+        gdn_head_v_dim=8,
+        gdn_conv_dim=32,
+        gdn_conv_kernel=4,
+        max_marks=4,
+        mark_dtype="fp32",
+    )
+    arena.debug_invariants()
+
+    # Static pool shapes include index 0 as eagerly reserved dump slot
+    assert len(arena.k_pools) == 2 and len(arena.v_pools) == 2
+    for kp, vp in zip(arena.k_pools, arena.v_pools):
+        assert kp.shape == (4, 9, 128, 16)
+        assert vp.shape == (4, 9, 128, 16)
+    assert len(arena.rec_pools) == 2 and arena.rec_pools[0].shape == (5, 4, 8, 8)
+    assert arena.rec_pools[0].dtype == torch.float32
+    assert arena.conv_pools[0].shape == (5, 3, 32)
+
+    # Sub-page lengths (0..127) never enter the trie and return exact remainders
+    for rem_len in (0, 1, 63, 127):
+        toks = np.arange(10, 10 + rem_len, dtype=np.int32)
+        ins = arena.insert(toks)
+        assert ins.page_ids == ()
+        assert ins.cached_tokens == 0
+        assert np.array_equal(ins.subpage_remainder, toks)
+        assert arena.used_pages == 0
+
+    # 2 full pages + 73-token remainder -> only 2 full pages cached, 73 tokens returned as remainder
+    full_2_plus_73 = np.concatenate([_make_block(1), _make_block(2), np.arange(900, 973, dtype=np.int32)])
+    ins = arena.insert(full_2_plus_73, save_terminal_mark=True)
+    assert ins.cached_tokens == 256
+    assert len(ins.page_ids) == 2
+    assert all(1 <= p <= 8 for p in ins.page_ids)
+    assert DUMP_PAGE_IDX not in ins.page_ids
+    assert len(ins.mark_slots) == 1 and 1 <= ins.mark_slots[0] <= 4
+    assert DUMP_MARK_IDX not in ins.mark_slots
+    assert len(ins.subpage_remainder) == 73
+    assert np.array_equal(ins.subpage_remainder, np.arange(900, 973, dtype=np.int32))
+    arena.debug_invariants()
+
+    # Match with different 19-token tail hits all 256 aligned tokens and returns 19-token remainder
+    query = np.concatenate([_make_block(1), _make_block(2), np.arange(500, 519, dtype=np.int32)])
+    m = arena.match(query)
+    assert m.matched_tokens == 256
+    assert m.matched_pages == ins.page_ids
+    assert m.mark_slot == ins.mark_slots[0]
+    assert m.mark_token_pos == 256
+    assert np.array_equal(m.unmatched_tokens, np.arange(500, 519, dtype=np.int32))
+    assert np.array_equal(m.subpage_remainder, np.arange(500, 519, dtype=np.int32))
+
+    # Dump page writes are safe no-ops; out-of-bounds indices raise IndexError
+    dummy_kv = torch.ones(4, 128, 16, dtype=torch.bfloat16)
+    arena.write_kv_page(0, DUMP_PAGE_IDX, dummy_kv, dummy_kv)
+    assert float(arena.k_pools[0][:, DUMP_PAGE_IDX].abs().sum().item()) == 0.0
+    with pytest.raises(IndexError):
+        arena.write_kv_page(0, 9, dummy_kv, dummy_kv)
+    with pytest.raises(IndexError):
+        arena.read_kv_page(0, -1)
+
+
+def test_arena_patricia_split_and_forced_128bit_hash_collision_fallback():
+    """Patricia edge splitting preserves shared pages/pins, and np.array_equal rejects forced hash collisions."""
+    # 1. Patricia split on a 3-page compressed edge [A, B, C] -> insert [A, D] splits at block 1
+    arena = TPURadixKVArena(num_attn_layers=1, num_kv_heads=2, head_dim=8, max_pages=16)
+    bA, bB, bC, bD = _make_block(1), _make_block(2), _make_block(3), _make_block(4)
+
+    ins1 = arena.insert(np.concatenate([bA, bB, bC]))
+    assert len(ins1.page_ids) == 3
+
+    # Pin [A, B, C] before splitting to verify pin lease stays valid across edge split!
+    pinned = arena.match_and_pin(np.concatenate([bA, bB, bC]), step_id=1)
+    assert pinned.lease_id is not None and pinned.matched_pages == ins1.page_ids
+
+    ins2 = arena.insert(np.concatenate([bA, bD]))
+    assert ins2.page_ids[0] == ins1.page_ids[0]  # Page A shared!
+    assert ins2.new_page_ids == (ins2.page_ids[1],)  # Only page D allocated
+    assert arena.used_pages == 4
+    arena.debug_invariants()
+
+    # Both branches match cleanly; unpinning releases both split upper and lower nodes
+    assert arena.match(np.concatenate([bA, bB, bC])).matched_pages == ins1.page_ids
+    assert arena.match(np.concatenate([bA, bD])).matched_pages == ins2.page_ids
+    assert arena.unpin(pinned) is True
+    assert all(nd.pin_count == 0 for nd in arena._nodes.values())
+
+    # 2. Forced 128-bit hash collision: constant digest MUST NOT produce false hits
+    const_digest = b"\xAA" * 16
+    arena_col = TPURadixKVArena(
+        num_attn_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        max_pages=16,
+        hash_fn=lambda _toks, _mk: const_digest,
+    )
+    ins_x = arena_col.insert(np.concatenate([bA, bB]))
+    # Querying [bD, bB] has identical forced 128-bit hash -> MUST be rejected by np.array_equal!
+    m_miss = arena_col.match(np.concatenate([bD, bB]))
+    assert m_miss.matched_tokens == 0 and m_miss.matched_pages == ()
+    assert arena_col.hash_collisions >= 1
+
+    # Inserting colliding block [bD, bC] coexists in the same digest bucket without clobbering [bA, bB]
+    ins_y = arena_col.insert(np.concatenate([bD, bC]))
+    assert ins_y.page_ids[0] != ins_x.page_ids[0]
+    assert arena_col.match(np.concatenate([bA, bB])).matched_pages == ins_x.page_ids
+    assert arena_col.match(np.concatenate([bD, bC])).matched_pages == ins_y.page_ids
+    # Collision on the 2nd block inside a compressed edge also rejected cleanly
+    m_partial = arena_col.match(np.concatenate([bA, bC]))
+    assert m_partial.matched_tokens == TPU_PAGE
+    assert m_partial.matched_pages == (ins_x.page_ids[0],)
+    arena_col.debug_invariants()
+
+
+def test_arena_leaf_only_slru_eviction_pinning_and_unified_budget():
+    """O(1) leaf-only SLRU protects ancestors & pinned leaves, promotes on hit, and enforces unified byte budget."""
+    arena = TPURadixKVArena(
+        num_attn_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        max_pages=4,
+        kv_dtype=torch.bfloat16,
+        num_gdn_layers=1,
+        gdn_num_v_heads=2,
+        gdn_head_k_dim=8,
+        gdn_head_v_dim=8,
+        gdn_conv_dim=16,
+        gdn_conv_kernel=4,
+        max_marks=4,
+        mark_dtype="bf16",
+    )
+    assert arena.rec_pools[0].dtype == torch.bfloat16
+
+    root = _make_block(10)
+    leaf1 = _make_block(11)
+    leaf2 = _make_block(12)
+    leaf3 = _make_block(13)
+    leaf4 = _make_block(14)
+
+    # Insert [root, leaf1] (2 pages), then [root, leaf2] (+1 page = 3) and [root, leaf3] (+1 page = 4, full)
+    arena.insert(np.concatenate([root, leaf1]), save_terminal_mark=True)
+    arena.insert(np.concatenate([root, leaf2]), save_terminal_mark=True)
+    arena.insert(np.concatenate([root, leaf3]), save_terminal_mark=True)
+    assert arena.used_pages == 4 and arena.used_marks == 3
+    arena.debug_invariants()
+
+    # Promote leaf1 to protected by matching it, and pin leaf2 in step 5
+    m1 = arena.match(np.concatenate([root, leaf1]))
+    assert m1.matched_tokens == 256
+    m2_pin = arena.match_and_pin(np.concatenate([root, leaf2]), step_id=5)
+    assert m2_pin.lease_id is not None
+
+    # Insert [root, leaf4] requires 1 page -> probation has leaf2 (pinned) and leaf3 (unpinned).
+    # Must evict ONLY leaf3 (never ancestor `root`, never pinned `leaf2`, never protected `leaf1`)!
+    ins4 = arena.insert(np.concatenate([root, leaf4]), save_terminal_mark=True)
+    assert len(ins4.evicted_pages) == 1
+    assert arena.match(np.concatenate([root, leaf3])).matched_tokens == TPU_PAGE  # root survived, leaf3 evicted
+    assert arena.match(np.concatenate([root, leaf1])).matched_tokens == 256       # protected survived
+    assert arena.match(np.concatenate([root, leaf2])).matched_tokens == 256       # pinned survived
+    assert arena.match(np.concatenate([root, leaf4])).matched_tokens == 256
+    arena.debug_invariants()
+
+    # Step fence releases leaf2 pin; generation fence invalidates old leases on reset
+    assert arena.release_step(4) == 0
+    assert arena.release_step(5) == 1
+    assert arena.active_lease_count == 0
+
+    m_old = arena.match_and_pin(np.concatenate([root, leaf4]), step_id=6)
+    old_gen = m_old.generation
+    arena.reset()
+    assert arena.generation == old_gen + 1
+    assert arena.unpin(m_old) is False
+    assert arena.used_pages == 0 and arena.used_marks == 0
+    arena.debug_invariants()
+
+    # Unified byte budget test: verify budget_bytes constrains combined KV + GDN mark usage
+    kv_b = arena.kv_page_bytes
+    mk_b = arena.mark_slot_bytes
+    tight_budget = 3 * kv_b + 1 * mk_b
+    tight = TPURadixKVArena(
+        num_attn_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        max_pages=4,
+        max_marks=4,
+        budget_bytes=tight_budget,
+        kv_dtype=torch.bfloat16,
+        num_gdn_layers=1,
+        gdn_num_v_heads=2,
+        gdn_head_k_dim=8,
+        gdn_head_v_dim=8,
+        gdn_conv_dim=16,
+        gdn_conv_kernel=4,
+        mark_dtype="fp32",
+    )
+    tight.insert(np.concatenate([_make_block(1), _make_block(2)]), save_terminal_mark=True)
+    assert tight.used_bytes <= tight_budget
+    tight.insert(np.concatenate([_make_block(3)]), save_terminal_mark=True)
+    assert tight.used_bytes <= tight_budget
+    tight.debug_invariants()
+
+    # Auto-sizing from unified budget_bytes (max_pages=None, max_marks=None)
+    auto_arena = TPURadixKVArena(
+        num_attn_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        budget_bytes=4 * kv_b + 2 * mk_b,
+        kv_dtype=torch.bfloat16,
+        num_gdn_layers=1,
+        gdn_num_v_heads=2,
+        gdn_head_k_dim=8,
+        gdn_head_v_dim=8,
+        gdn_conv_dim=16,
+        gdn_conv_kernel=4,
+        mark_dtype="fp32",
+        allocate_buffers=False,
+    )
+    assert auto_arena.max_pages >= 2 and auto_arena.max_marks >= 1
+    assert auto_arena.max_pages * kv_b + auto_arena.max_marks * mk_b <= auto_arena.budget_bytes
+
+    # Ancestor becomes evictable once its last child leaf is evicted
+    anc_arena = TPURadixKVArena(num_attn_layers=1, num_kv_heads=2, head_dim=8, max_pages=3, allocate_buffers=False)
+    anc_arena.insert(np.concatenate([_make_block(20), _make_block(21)]))
+    anc_arena.insert(np.concatenate([_make_block(20), _make_block(22)]))  # root 20 now internal ancestor
+    assert anc_arena.used_pages == 3
+    # Inserting a fresh 3-page disjoint sequence must evict leaves 21, 22, AND then newly-leaf ancestor 20
+    anc_arena.insert(np.concatenate([_make_block(30), _make_block(31), _make_block(32)]))
+    assert anc_arena.match(_make_block(20)).matched_tokens == 0
+    assert anc_arena.match(np.concatenate([_make_block(30), _make_block(31), _make_block(32)])).matched_tokens == 384
+    anc_arena.debug_invariants()
+
+
+def test_arena_multimodal_media_key_separation():
+    """Identical <|image_pad|> tokens with distinct media_keys must NEVER collide."""
+    arena = TPURadixKVArena(num_attn_layers=1, num_kv_heads=2, head_dim=8, max_pages=16)
+    img_pad_block = np.full(TPU_PAGE, 151655, dtype=np.int32)  # <|image_pad|> x 128
+    text_block = _make_block(42)
+
+    seq = np.concatenate([img_pad_block, text_block])
+    ins_a = arena.insert(seq, media_keys=["sha256:screenshot_A", None])
+    ins_b = arena.insert(seq, media_keys=["sha256:screenshot_B", None])
+
+    assert ins_a.page_ids[0] != ins_b.page_ids[0]
+    assert ins_a.page_ids[1] != ins_b.page_ids[1]
+
+    # Exact match hits the right screenshot; unknown screenshot misses completely
+    assert arena.match(seq, media_keys=["sha256:screenshot_A", None]).matched_pages == ins_a.page_ids
+    assert arena.match(seq, media_keys=["sha256:screenshot_B", None]).matched_pages == ins_b.page_ids
+    assert arena.match(seq, media_keys=["sha256:screenshot_C", None]).matched_tokens == 0
+    assert arena.match(seq, media_keys=None).matched_tokens == 0
+    arena.debug_invariants()
+
+
+def test_arena_rank0_tp_lockstep_step_plan_broadcast():
+    """Rank-0 export_step_plan -> flat int32 ICI round-trip -> worker apply_step_plan matches bit-for-bit."""
+    kw = dict(
+        num_attn_layers=1, num_kv_heads=2, head_dim=8, max_pages=6,
+        num_gdn_layers=1, gdn_num_v_heads=2, gdn_head_k_dim=8, gdn_head_v_dim=8,
+        gdn_conv_dim=16, gdn_conv_kernel=4, max_marks=4, allocate_buffers=False,
+    )
+    rank0 = TPURadixKVArena(**kw)
+    worker1 = TPURadixKVArena(**kw)
+    worker2 = TPURadixKVArena(**kw)
+
+    # Step 1: insert 2 sequences on Rank 0
+    ins1 = rank0.insert(np.concatenate([_make_block(1), _make_block(2)]), save_terminal_mark=True)
+    ins2 = rank0.insert(np.concatenate([_make_block(3), _make_block(4)]), save_terminal_mark=True)
+    plan1 = rank0.export_step_plan(
+        page_table=list(ins1.page_ids) + list(ins2.page_ids),
+        write_pages=list(ins1.new_page_ids) + list(ins2.new_page_ids),
+        mark_slots=list(ins1.mark_slots) + list(ins2.mark_slots),
+        max_logical_pages=8,
+    )
+    flat1 = plan1.to_flat_int32()
+    assert flat1.dtype == np.int32
+    unpacked1 = StepPlan.from_flat_int32(flat1)
+
+    pt0, wp0, ms0 = plan1.as_arrays()
+    assert pt0.shape == (8,) and pt0.dtype == np.int32
+    assert list(pt0[4:]) == [DUMP_PAGE_IDX] * 4  # padded with dump page 0
+
+    for w in (worker1, worker2):
+        pt_w, wp_w, ms_w = w.apply_step_plan(unpacked1)
+        assert np.array_equal(pt_w, pt0)
+        assert np.array_equal(wp_w, wp0)
+        assert np.array_equal(ms_w, ms0)
+        assert w._allocated_pages == rank0._allocated_pages
+        assert w._allocated_marks == rank0._allocated_marks
+        assert w.step_id == rank0.step_id
+
+    # Step 2: insert 3 pages forcing eviction on Rank 0 -> workers mirror exact evictions + new allocations
+    ins3 = rank0.insert(np.concatenate([_make_block(5), _make_block(6), _make_block(7)]), save_terminal_mark=True)
+    assert len(ins3.evicted_pages) >= 1
+    plan2 = rank0.export_step_plan(
+        page_table=ins3.page_ids,
+        write_pages=ins3.new_page_ids,
+        mark_slots=ins3.mark_slots,
+        max_logical_pages=8,
+    )
+    unpacked2 = StepPlan.from_flat_int32(plan2.to_flat_int32())
+    for w in (worker1, worker2):
+        w.apply_step_plan(unpacked2)
+        assert w._allocated_pages == rank0._allocated_pages
+        assert w._allocated_marks == rank0._allocated_marks
+        assert w.step_id == rank0.step_id
+
+
+def test_opt_in_cli_flags_env_and_batch_invariant_bf16_refusal(monkeypatch):
+    """Default OFF / fp32, FLIDE_TPU_PREFIX_TREE=1 & CLI flags, auto-refusal of bf16 + --batch-invariant."""
+    monkeypatch.delenv("FLIDE_TPU_PREFIX_TREE", raising=False)
+    monkeypatch.delenv("FLIDE_TPU_SESSION_MARK_DTYPE", raising=False)
+    assert is_prefix_tree_enabled() is False
+    assert resolve_session_mark_dtype() == "fp32"
+
+    # Auto-refuse bf16 when batch_invariant=True
+    with pytest.raises(ValueError, match="refused"):
+        resolve_session_mark_dtype("bf16", batch_invariant=True)
+
+    # CLI serve-dist parser defaults & opt-in flags
+    ap = build_serve_dist_parser()
+    args_def = ap.parse_args(["--model", "dummy"])
+    opts_def = resolve_prefix_tree_cli_options(args_def)
+    assert opts_def == {
+        "experimental_prefix_tree": False,
+        "session_mark_dtype": "fp32",
+        "batch_invariant": False,
+    }
+
+    args_on = ap.parse_args(["--model", "dummy", "--experimental-prefix-tree", "--session-mark-dtype", "bf16"])
+    opts_on = resolve_prefix_tree_cli_options(args_on)
+    assert opts_on["experimental_prefix_tree"] is True
+    assert opts_on["session_mark_dtype"] == "bf16"
+
+    args_bad = ap.parse_args(["--model", "dummy", "--session-mark-dtype", "bf16", "--batch-invariant"])
+    with pytest.raises(ValueError, match="refused"):
+        resolve_prefix_tree_cli_options(args_bad)
+
+    # main() helper rejects bf16 + --batch-invariant with SystemExit
+    with pytest.raises(SystemExit, match="refused"):
+        _extract_tpu_prefix_tree_flags(["serve", "--model", "m", "--session-mark-dtype", "bf16", "--batch-invariant"])
+
+    rem, extracted = _extract_tpu_prefix_tree_flags(
+        ["serve", "--model", "m", "--experimental-prefix-tree", "--session-mark-dtype=fp32", "--batch-invariant"]
+    )
+    assert "--experimental-prefix-tree" not in rem
+    assert "--batch-invariant" in rem
+    assert extracted["experimental_prefix_tree"] is True and extracted["session_mark_dtype"] == "fp32"
+
+    # Backbone wiring: env var FLIDE_TPU_PREFIX_TREE=1 opts in; default OFF keeps radix_arena=None
+    bb_off = build_mini_backbone(seed=5)
+    assert bb_off.experimental_prefix_tree is False
+    assert bb_off.radix_arena is None
+    assert TpuRequestGraphs(bb_off, flat_ladder=(64,)).radix_arena is None
+
+    monkeypatch.setenv("FLIDE_TPU_PREFIX_TREE", "1")
+    assert is_prefix_tree_enabled() is True
+    lm_on = _MiniQwen35CausalLM().eval()
+    bb_on = Qwen35Tpu(lm_on, device=torch.device("cpu"), dtype=torch.float32, session_mark_dtype="bf16")
+    assert bb_on.experimental_prefix_tree is True
+    arena = bb_on.init_radix_arena(max_pages=4, max_marks=2)
+    assert arena.rec_pools[0].dtype == torch.bfloat16
+    assert TpuRequestGraphs(bb_on, flat_ladder=(64,)).radix_arena is arena
+
+    with pytest.raises(ValueError, match="refused"):
+        Qwen35Tpu(_MiniQwen35CausalLM().eval(), device=torch.device("cpu"), dtype=torch.float32,
+                   session_mark_dtype="bf16", batch_invariant=True)
+
+
+# ---------------------------------------------------------------------------
+# Workstream 2B: 3-Span Paged Attention Reference & Plan Parity
+# ---------------------------------------------------------------------------
+
+
+def _dense_3span_causal_tree_ref(
+    q: torch.Tensor,          # [T, Hq, D]
+    k_logical: torch.Tensor,  # [K_total, Hkv, D]
+    v_logical: torch.Tensor,  # [K_total, Hkv, D]
+    ranges: torch.Tensor,     # [6, T]
+    scaling: float,
+) -> torch.Tensor:
+    T, hq, d = q.shape
+    hkv = k_logical.shape[1]
+    groups = hq // hkv
+    K_total = k_logical.shape[0]
+    qf = q.float() * scaling
+    kf = k_logical.float().repeat_interleave(groups, dim=1)
+    vf = v_logical.float().repeat_interleave(groups, dim=1)
+
+    kb = torch.arange(K_total)[None, :]
+    vis = (
+        ((kb >= ranges[0][:, None]) & (kb < ranges[1][:, None]))
+        | ((kb >= ranges[2][:, None]) & (kb < ranges[3][:, None]))
+        | ((kb >= ranges[4][:, None]) & (kb < ranges[5][:, None]))
+    )
+    scores = torch.einsum("thd,khd->thk", qf, kf)
+    scores = scores.masked_fill(~vis.unsqueeze(1), -1e30)
+    probs = torch.softmax(scores, dim=-1)
+    probs = torch.where(vis.unsqueeze(1), probs, torch.zeros_like(probs))
+    out = torch.einsum("thk,khd->thd", probs, vf)
+    return out.to(q.dtype)
+
+
+def test_paged_3span_attention_exact_equivalence_3level_tree_gqa_and_dump_page():
+    """Exact equivalence of paged_3span_attention_ref (PyTorch, NumPy, JAX, block-sparse) vs dense 3-level tree."""
+    torch.manual_seed(314)
+    # 3-level tree laid out across non-contiguous physical pages:
+    #   L0 cached trunk: 2 pages = 256 tokens (logical [0, 256))
+    #   L1 doc A: 160 tokens (logical [256, 416)), doc B: 140 tokens (logical [416, 556))
+    #   L2 branch A1 (child of doc A): 45 tokens (logical [556, 601))
+    #   L2 branch A2 (child of doc A): 35 tokens (logical [601, 636))
+    #   L2 branch B1 (child of doc B): 50 tokens (logical [636, 686))
+    # Total live logical KV = 686 tokens -> 6 logical pages (768 slots); plus 2 trailing dump pages (8 logical pages)
+    n_l0 = 256
+    n_dA, n_dB = 160, 140
+    n_bA1, n_bA2, n_bB1 = 45, 35, 50
+    live_kv = n_l0 + n_dA + n_dB + n_bA1 + n_bA2 + n_bB1  # 686
+    live_pages = (live_kv + TPU_PAGE - 1) // TPU_PAGE      # 6
+    max_logical_pages = 8
+    max_pages = 10
+
+    # Queries are the live L1 + L2 tokens (430 queries) + 18 zero-span padding queries = 448
+    T_live = n_dA + n_dB + n_bA1 + n_bA2 + n_bB1  # 430
+    T = 448
+    Hq, Hkv, D = 8, 2, 32  # 4x GQA
+    scaling = D ** -0.5
+
+    q = torch.randn(T, Hq, D)
+    k_logical = torch.randn(max_logical_pages * TPU_PAGE, Hkv, D)
+    v_logical = torch.randn(max_logical_pages * TPU_PAGE, Hkv, D)
+
+    # Scrambled non-contiguous physical page table; logical pages 6..7 map to dump page 0!
+    phys_perm = [9, 3, 7, 1, 10, 4, DUMP_PAGE_IDX, DUMP_PAGE_IDX]
+    page_table = torch.tensor(phys_perm, dtype=torch.int32)
+
+    k_pool = torch.zeros(Hkv, max_pages + 1, TPU_PAGE, D)
+    v_pool = torch.zeros(Hkv, max_pages + 1, TPU_PAGE, D)
+    # Fill dump page 0 with extreme garbage to prove zero contamination!
+    k_pool[:, DUMP_PAGE_IDX].fill_(1e6)
+    v_pool[:, DUMP_PAGE_IDX].fill_(-1e6)
+
+    for lp in range(live_pages):
+        pp = phys_perm[lp]
+        s0, s1 = lp * TPU_PAGE, (lp + 1) * TPU_PAGE
+        k_pool[:, pp] = k_logical[s0:s1].permute(1, 0, 2)
+        v_pool[:, pp] = v_logical[s0:s1].permute(1, 0, 2)
+
+    # Build 3-span ranges [6, T] for all queries
+    ranges = np.zeros((6, T), dtype=np.int32)
+    at_q = 0
+    # Doc A queries (logical keys [256, 416)): Span0=[0,256), Span1=[256, 256+i+1), Span2=[0,0)
+    ar = np.arange(n_dA, dtype=np.int32)
+    ranges[0, at_q : at_q + n_dA] = 0
+    ranges[1, at_q : at_q + n_dA] = n_l0
+    ranges[2, at_q : at_q + n_dA] = n_l0
+    ranges[3, at_q : at_q + n_dA] = n_l0 + ar + 1
+    at_q += n_dA
+
+    # Doc B queries (logical keys [416, 556)): Span0=[0,256), Span1=[416, 416+i+1), Span2=[0,0)
+    dB_start = n_l0 + n_dA
+    ar = np.arange(n_dB, dtype=np.int32)
+    ranges[0, at_q : at_q + n_dB] = 0
+    ranges[1, at_q : at_q + n_dB] = n_l0
+    ranges[2, at_q : at_q + n_dB] = dB_start
+    ranges[3, at_q : at_q + n_dB] = dB_start + ar + 1
+    at_q += n_dB
+
+    # Branch A1 (logical [556, 601)): Span0=L0, Span1=Doc A, Span2=self causal
+    bA1_start = dB_start + n_dB
+    ar = np.arange(n_bA1, dtype=np.int32)
+    ranges[0, at_q : at_q + n_bA1] = 0
+    ranges[1, at_q : at_q + n_bA1] = n_l0
+    ranges[2, at_q : at_q + n_bA1] = n_l0
+    ranges[3, at_q : at_q + n_bA1] = n_l0 + n_dA
+    ranges[4, at_q : at_q + n_bA1] = bA1_start
+    ranges[5, at_q : at_q + n_bA1] = bA1_start + ar + 1
+    at_q += n_bA1
+
+    # Branch A2 (logical [601, 636)): Span0=L0, Span1=Doc A, Span2=self causal (isolated from A1!)
+    bA2_start = bA1_start + n_bA1
+    ar = np.arange(n_bA2, dtype=np.int32)
+    ranges[0, at_q : at_q + n_bA2] = 0
+    ranges[1, at_q : at_q + n_bA2] = n_l0
+    ranges[2, at_q : at_q + n_bA2] = n_l0
+    ranges[3, at_q : at_q + n_bA2] = n_l0 + n_dA
+    ranges[4, at_q : at_q + n_bA2] = bA2_start
+    ranges[5, at_q : at_q + n_bA2] = bA2_start + ar + 1
+    at_q += n_bA2
+
+    # Branch B1 (logical [636, 686)): Span0=L0, Span1=Doc B, Span2=self causal
+    bB1_start = bA2_start + n_bA2
+    ar = np.arange(n_bB1, dtype=np.int32)
+    ranges[0, at_q : at_q + n_bB1] = 0
+    ranges[1, at_q : at_q + n_bB1] = n_l0
+    ranges[2, at_q : at_q + n_bB1] = dB_start
+    ranges[3, at_q : at_q + n_bB1] = dB_start + n_dB
+    ranges[4, at_q : at_q + n_bB1] = bB1_start
+    ranges[5, at_q : at_q + n_bB1] = bB1_start + ar + 1
+    at_q += n_bB1
+    assert at_q == T_live
+
+    # Remaining padding queries have zero-length spans + one query pointing solely at dump page 6 ([768, 896))
+    ranges[0, T_live] = 6 * TPU_PAGE
+    ranges[1, T_live] = 7 * TPU_PAGE
+    ranges_t = torch.from_numpy(ranges)
+
+    # Dense reference (masking out dump-page tokens >= live_pages * 128)
+    ranges_dense = ranges_t.clone()
+    ranges_dense[0, T_live] = 0
+    ranges_dense[1, T_live] = 0
+    dense_ref = _dense_3span_causal_tree_ref(q, k_logical, v_logical, ranges_dense, scaling)
+
+    # Verify both ppb=4 (block_k=512) and ppb=1 (block_k=128) + block-sparse plan in PyTorch
+    assert select_pages_per_compute_block(max_pages, max_logical_pages) == 4
+    assert select_pages_per_compute_block(3, 8) == 1
+    assert select_pages_per_compute_block(8, 2) == 1
+
+    for ppb in (4, 1):
+        got = paged_3span_attention(q, k_pool, v_pool, page_table, ranges_t, scaling, pages_per_compute_block=ppb)
+        assert torch.isfinite(got).all()
+        assert (got - dense_ref).abs().max().item() < 1e-5, f"Torch mismatch for ppb={ppb}"
+        # Query pointing only at dump page 0 must produce exact zeros (no garbage leak!)
+        assert float(got[T_live].abs().max().item()) == 0.0
+
+        got_bs = paged_3span_attention_ref(
+            q, k_pool, v_pool, page_table, ranges_t, scaling,
+            pages_per_compute_block=ppb, use_block_sparse_plan=True, block_q=128,
+        )
+        assert (got_bs - dense_ref).abs().max().item() < 1e-5, f"Block-sparse mismatch for ppb={ppb}"
+
+    # NumPy path parity
+    got_np = paged_3span_attention_ref(
+        q.numpy(), k_pool.numpy(), v_pool.numpy(), page_table.numpy(), ranges, scaling, pages_per_compute_block=4
+    )
+    assert np.max(np.abs(got_np - dense_ref.numpy())) < 1e-5
+
+    # JAX path + JAX vs NumPy block-sparse plan parity
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    got_jax = paged_3span_attention_ref(
+        jnp.asarray(q.numpy()),
+        jnp.asarray(k_pool.numpy()),
+        jnp.asarray(v_pool.numpy()),
+        jnp.asarray(page_table.numpy()),
+        jnp.asarray(ranges),
+        scaling,
+        pages_per_compute_block=4,
+    )
+    assert np.max(np.abs(np.asarray(jax.device_get(got_jax)) - dense_ref.numpy())) < 1e-5
+
+    np_bm, np_pt = build_paged_3span_plan_np(ranges, page_table.numpy(), block_q=128, pages_per_compute_block=4)
+    pad_q = (128 - (T % 128)) % 128
+    ranges_p = jnp.pad(jnp.asarray(ranges), ((0, 0), (0, pad_q)))
+    j_bm, j_pt = build_paged_3span_plan_jax(
+        ranges_p, jnp.asarray(page_table.numpy()), block_q=128, pages_per_compute_block=4
+    )
+    assert np.array_equal(np_bm, np.asarray(jax.device_get(j_bm)))
+    assert np.array_equal(np_pt, np.asarray(jax.device_get(j_pt)))
+
+
+# ---------------------------------------------------------------------------
+# Workstream 2C: Multi-level Tree GDN (parent-indexed, skip_writeback, snapshots)
+# ---------------------------------------------------------------------------
+
+
+def _isolated_single_seq_gdn(qkv, b, a, conv_w, a_log, dt_bias, n_kq, n_v, d_k, d_v):
+    L = int(qkv.shape[0])
+    return _gdn_flat_two_pass_cpu(
+        qkv, b, a, conv_w, None, a_log, dt_bias,
+        torch.tensor([0, L], dtype=torch.int32),
+        torch.tensor([L], dtype=torch.int32),
+        torch.tensor([1], dtype=torch.int32),
+        torch.tensor([L, L], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        n_kq, n_v, d_k, d_v,
+    )
+
+
+def test_gdn_tree_forward_3level_parity_skip_writeback_and_snapshots():
+    """Exact equivalence of gdn_tree_forward (fp32 & bf16, snapshots, leaf skip_writeback) vs isolated GDN."""
+    torch.manual_seed(2026)
+    n_kq, n_v, d_k, d_v, K = 2, 4, 8, 8, 4
+    conv_dim = 2 * n_kq * d_k + n_v * d_v
+    conv_w = torch.randn(conv_dim, 1, K) * 0.2
+    a_log = torch.randn(n_v) * 0.3 - 1.0
+    dt_bias = torch.randn(n_v) * 0.2
+
+    # 3-level tree:
+    #   L0 root: 256 tokens (snapshots at 128 -> slot 5, 256 -> slot 6; terminal write -> slot 1)
+    #   L1 docA: 75 tokens (parent slot 1 -> write slot 2), docB: 135 tokens (parent slot 1 -> write slot 3, snap@128 -> slot 7)
+    #   L2 branches (ALL leaves with skip_writeback=True!):
+    #     bA1 (33 tok, parent 2), bA2 (41 tok, parent 2), bB1 (29 tok, parent 3), bMid (27 tok, parent 5 = mid-loop snap at L0[0:128]!)
+    l0 = 256
+    dA, dB = 75, 135
+    bA1, bA2, bB1, bMid = 33, 41, 29, 27
+    lens = [l0, dA, dB, bA1, bA2, bB1, bMid]
+    offs = [0]
+    for x in lens:
+        offs.append(offs[-1] + x)
+    T = offs[-1] + 16  # padded tail
+
+    qkv = torch.randn(T, conv_dim)
+    b_raw = torch.randn(T, n_v)
+    a_raw = torch.randn(T, n_v)
+
+    lvl0 = GdnTreeLevelSpec(
+        seg_cu=torch.tensor([offs[0], offs[1]], dtype=torch.int32),
+        seg_lens=torch.tensor([l0], dtype=torch.int32),
+        n_segs=1,
+        read_state_indices=torch.tensor([0], dtype=torch.int32),
+        write_state_indices=torch.tensor([1], dtype=torch.int32),
+        skip_writeback=torch.tensor([False]),
+        snapshot_every=128,
+        snapshot_slots=torch.tensor([[5, 6]], dtype=torch.int32),
+    )
+    lvl1 = GdnTreeLevelSpec(
+        seg_cu=torch.tensor([offs[1], offs[2], offs[3]], dtype=torch.int32),
+        seg_lens=torch.tensor([dA, dB], dtype=torch.int32),
+        n_segs=2,
+        read_state_indices=torch.tensor([1, 1], dtype=torch.int32),
+        write_state_indices=torch.tensor([2, 3], dtype=torch.int32),
+        skip_writeback=torch.tensor([False, False]),
+        snapshot_every=128,
+        snapshot_slots=torch.tensor([[0], [7]], dtype=torch.int32),
+    )
+    # Leaf level: intentionally pass non-zero write_state_indices [4, 4, 4, 4] WITH skip_writeback=True
+    # to prove leaf writeback is completely skipped and slot 4 is NOT allocated or written!
+    lvl2 = GdnTreeLevelSpec(
+        seg_cu=torch.tensor([offs[3], offs[4], offs[5], offs[6], offs[7]], dtype=torch.int32),
+        seg_lens=torch.tensor([bA1, bA2, bB1, bMid], dtype=torch.int32),
+        n_segs=4,
+        read_state_indices=torch.tensor([2, 2, 3, 5], dtype=torch.int32),
+        write_state_indices=torch.tensor([4, 4, 4, 4], dtype=torch.int32),
+        skip_writeback=torch.tensor([True, True, True, True]),
+    )
+
+    out_fp32, conv_pool, rec_pool = gdn_tree_forward(
+        qkv, b_raw, a_raw, conv_w, None, a_log, dt_bias,
+        [lvl0, lvl1, lvl2], n_kq, n_v, d_k, d_v, mark_dtype="fp32",
+    )
+    # Minimal pool allocation: highest referenced non-leaf/snapshot slot is 7 -> pool_size == 8 (never B_MAX=256!)
+    assert conv_pool.shape[0] == 8 and rec_pool.shape[0] == 8
+    assert rec_pool.dtype == torch.float32
+    # Slot 4 (leaf write target with skip_writeback=True) and slot 0 (null) must remain exact zeros!
+    assert float(conv_pool[4].abs().sum().item()) == 0.0
+    assert float(rec_pool[4].abs().sum().item()) == 0.0
+    assert float(conv_pool[0].abs().sum().item()) == 0.0
+    assert float(rec_pool[0].abs().sum().item()) == 0.0
+    # Snapshot at 256 (slot 6) must equal terminal L0 state (slot 1)
+    assert (rec_pool[6] - rec_pool[1]).abs().max().item() == 0.0
+    assert (conv_pool[6] - conv_pool[1]).abs().max().item() == 0.0
+
+    # Compare every single leaf (including mid-loop snapshot child bMid!) against isolated sequential GDN
+    paths = [
+        ("bA1", [(offs[0], offs[1]), (offs[1], offs[2]), (offs[3], offs[4])]),
+        ("bA2", [(offs[0], offs[1]), (offs[1], offs[2]), (offs[4], offs[5])]),
+        ("bB1", [(offs[0], offs[1]), (offs[2], offs[3]), (offs[5], offs[6])]),
+        ("bMid", [(offs[0], offs[0] + 128), (offs[6], offs[7])]),
+    ]
+    for name, segs in paths:
+        qkv_iso = torch.cat([qkv[s:e] for s, e in segs], dim=0)
+        b_iso = torch.cat([b_raw[s:e] for s, e in segs], dim=0)
+        a_iso = torch.cat([a_raw[s:e] for s, e in segs], dim=0)
+        out_iso = _isolated_single_seq_gdn(qkv_iso, b_iso, a_iso, conv_w, a_log, dt_bias, n_kq, n_v, d_k, d_v)
+        leaf_s, leaf_e = segs[-1]
+        leaf_len = leaf_e - leaf_s
+        diff = (out_fp32[leaf_s:leaf_e] - out_iso[-leaf_len:]).abs().max().item()
+        assert diff < 1e-4, f"{name} diverged from isolated ground truth: {diff}"
+
+    # Verify bf16 mark_dtype path works and stays within expected bf16 state-quantization tolerance
+    out_bf16, _, rec_bf16 = gdn_tree_forward(
+        qkv, b_raw, a_raw, conv_w, None, a_log, dt_bias,
+        [lvl0, lvl1, lvl2], n_kq, n_v, d_k, d_v, mark_dtype="bf16",
+    )
+    assert rec_bf16.dtype == torch.bfloat16
+    assert (out_bf16[: offs[7]] - out_fp32[: offs[7]]).abs().max().item() < 5e-2
+
+    # Verify JAX lax.while_loop tree level step matches CPU fp32 reference on all 3 levels!
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    cp_j = jnp.zeros((8, K - 1, conv_dim), dtype=jnp.float32)
+    rp_j = jnp.zeros((8, n_v, d_k, d_v), dtype=jnp.float32)
+    ob_j = jnp.zeros((T, n_v, d_v), dtype=jnp.float32)
+    for lvl in (lvl0, lvl1, lvl2):
+        ob_j, cp_j, rp_j = jax_gdn_tree_level_step_while(
+            jnp.asarray(qkv.numpy()),
+            jnp.asarray(b_raw.numpy()),
+            jnp.asarray(a_raw.numpy()),
+            jnp.asarray(conv_w.numpy()),
+            jnp.asarray(a_log.numpy()),
+            jnp.asarray(dt_bias.numpy()),
+            cp_j,
+            rp_j,
+            jnp.asarray(lvl.seg_cu.numpy()),
+            jnp.asarray(lvl.seg_lens.numpy()),
+            jnp.asarray([int(lvl.n_segs)], dtype=jnp.int32),
+            jnp.asarray(lvl.read_state_indices.numpy()),
+            jnp.asarray(lvl.write_state_indices.numpy()),
+            jnp.asarray(lvl.skip_writeback.numpy()),
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+            snapshot_every=lvl.snapshot_every,
+            snapshot_slots=jnp.asarray(lvl.snapshot_slots.numpy()) if lvl.snapshot_slots is not None else None,
+            mark_dtype="fp32",
+            out_init=ob_j,
+        )
+    got_j = torch.from_numpy(np.asarray(jax.device_get(ob_j)).copy())
+    assert (got_j[: offs[7]] - out_fp32[: offs[7]]).abs().max().item() < 1e-4
+    assert float(np.abs(np.asarray(jax.device_get(rp_j))[4]).sum()) == 0.0  # leaf writeback skipped in JAX too!
+
+    # snapshot_every not a multiple of 128 must be rejected
+    with pytest.raises(ValueError, match="multiple of 128"):
+        gdn_tree_level_step(
+            qkv, b_raw, a_raw, conv_w, None, a_log, dt_bias,
+            conv_pool, rec_pool, lvl0.seg_cu, lvl0.seg_lens, lvl0.n_segs,
+            lvl0.read_state_indices, lvl0.write_state_indices,
+            n_kq, n_v, d_k, d_v, snapshot_every=64,
+        )
+
+
+def test_gdn_state_indexed_v3_hook_detection_and_dispatch():
+    """has_vllm_torchtpu_gdn_state_indexed inspects signature accurately and dispatches when available."""
+    def _legacy_v3(qkv, b, a, states, state_indices, query_start_loc, distribution):
+        del qkv, b, a, states, state_indices, query_start_loc, distribution
+
+    called: list[dict] = []
+
+    def _state_indexed_v3(
+        qkv, b, a, states, conv_weight, conv_bias, a_log, dt_bias,
+        query_start_loc, seq_lens, read_state_indices, write_state_indices,
+        skip_writeback, n_kq, n_v, d_k, d_v, kernel_size, n_segs,
+    ):
+        called.append({
+            "read": read_state_indices.tolist(),
+            "write": write_state_indices.tolist(),
+            "skip": skip_writeback.tolist(),
+        })
+        return states, torch.zeros(qkv.shape[0], n_v, d_v, dtype=qkv.dtype)
+
+    assert has_vllm_torchtpu_gdn_state_indexed(_legacy_v3) is False
+    assert has_vllm_torchtpu_gdn_state_indexed(_state_indexed_v3) is True
+
+    n_kq, n_v, d_k, d_v, K = 2, 4, 4, 4, 4
+    conv_dim = 2 * n_kq * d_k + n_v * d_v
+    y, _, _ = gdn_tree_level_step(
+        torch.zeros(16, conv_dim),
+        torch.zeros(16, n_v),
+        torch.zeros(16, n_v),
+        torch.zeros(conv_dim, 1, K),
+        None,
+        torch.zeros(n_v),
+        torch.zeros(n_v),
+        torch.zeros(4, K - 1, conv_dim),
+        torch.zeros(4, n_v, d_k, d_v),
+        torch.tensor([0, 8, 16], dtype=torch.int32),
+        torch.tensor([8, 8], dtype=torch.int32),
+        2,
+        torch.tensor([1, 1], dtype=torch.int32),
+        torch.tensor([2, 3], dtype=torch.int32),
+        n_kq, n_v, d_k, d_v,
+        skip_writeback=torch.tensor([False, True]),
+        v3_fn=_state_indexed_v3,
+    )
+    assert y.shape == (16, n_v, d_v)
+    assert called == [{"read": [1, 1], "write": [2, 0], "skip": [False, True]}]
+
+
+# ---------------------------------------------------------------------------
+# Isolation & Zero-Touch Guarantees
+# ---------------------------------------------------------------------------
+
+
+def test_fork_attention_py_untouched_and_default_path_unchanged(monkeypatch):
+    """Verify fork_attention.py has zero git diff and default FLIDE_TPU_PREFIX_TREE=0 path is unchanged."""
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        ["git", "diff", "--", "src/flide_torchtpu/kernels/fork_attention.py"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout == "", f"fork_attention.py must remain 100% untouched! Diff:\n{proc.stdout}"
+
+    monkeypatch.setenv("FLIDE_TPU_PREFIX_TREE", "0")
+    bb1 = build_mini_backbone(seed=101)
+    bb2 = build_mini_backbone(seed=101)
+    assert bb1.experimental_prefix_tree is False and bb1.radix_arena is None
+    g1 = TpuRequestGraphs(bb1, flat_ladder=(64, 128))
+    g2 = TpuRequestGraphs(bb2, flat_ladder=(64, 128))
+    req = [([1, 2, 3, 4, 5, 6], [[7, 8, 9], [10, 11, 12]])]
+    y1 = g1.run_flat(req)
+    y2 = g2.run_flat(req)
+    assert y1 is not None and y2 is not None
+    assert torch.equal(y1, y2)
