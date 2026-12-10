@@ -33,6 +33,10 @@ log = logging.getLogger("flide_torchtpu.gdn")
 
 _OP_CACHE: dict = {}
 _OP_LOCK = threading.Lock()
+_VLLM_V3_OP_IDS: set[int] = set()
+# `vllm_torchtpu`'s `fused_conv1d_gdn` allocates 5x `s32[T]` metadata arrays in 1.00 MiB TPU SMEM;
+# above 32768 tokens (e.g. T=58289 eager forward on kev-27b) SMEM overflows.
+_VLLM_GDN_V3_MAX_TOKENS: int = 32768
 
 
 def _l2_normalize_torch(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -532,6 +536,8 @@ def _get_tpu_gdn_op(n_kq: int, n_v: int, d_k: int, d_v: int, kernel_size: int, u
             return torch.empty(qkv.shape[0], n_v, d_v, dtype=qkv.dtype, device=qkv.device)
 
         op.register_fake(_fake)
+        if use_pallas_v3:
+            _VLLM_V3_OP_IDS.add(id(op))
         _OP_CACHE[key] = op
         return op
 
@@ -566,9 +572,13 @@ def gdn_flat_two_pass(
     if is_tpu_device(qkv.device):
         if conv_bias is not None:
             raise ValueError("TPU GDN kernels do not support non-None conv_bias")
+        T_tok = int(qkv.shape[0])
         op = tpu_op
-        if op is None:
-            use_pallas = has_vllm_torchtpu_gdn()
+        if T_tok > _VLLM_GDN_V3_MAX_TOKENS and (op is None or id(op) in _VLLM_V3_OP_IDS):
+            # Bypass vllm_torchtpu pallas_v3 when T > 32768 to avoid 1 MiB TPU SMEM OOM.
+            op = _get_tpu_gdn_op(n_kq, n_v, d_k, d_v, int(conv_weight.shape[-1]), False)
+        elif op is None:
+            use_pallas = has_vllm_torchtpu_gdn() and (T_tok <= _VLLM_GDN_V3_MAX_TOKENS)
             op = _get_tpu_gdn_op(n_kq, n_v, d_k, d_v, int(conv_weight.shape[-1]), use_pallas)
         return op(
             qkv, b, a, conv_weight, a_log, dt_bias,

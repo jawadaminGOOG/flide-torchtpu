@@ -7,6 +7,7 @@ on CPU (or transferring the shard only to TPU), keeps peak HBM low and supports 
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import logging
 import os
@@ -117,6 +118,40 @@ _FP8_TARGET_RE = re.compile(
 def is_fp8_target(name: str) -> bool:
     """True for Qwen3.5 decoder projections quantized in FP8 (keeps GDN gates a/b, norms, embeddings in BF16)."""
     return "visual" not in name and _FP8_TARGET_RE.search(name) is not None
+
+
+def _reinit_rotary_module(rot_mod: torch.nn.Module, cfg: Any, device: torch.device) -> torch.nn.Module:
+    """Re-instantiate a rotary embedding module on CPU (never leaving meta/zero `inv_freq`) and move to `device`."""
+    rot_cls = type(rot_mod)
+    try:
+        params = set(inspect.signature(rot_cls.__init__).parameters)
+    except (TypeError, ValueError):
+        params = set()
+
+    inv_b = rot_mod._buffers.get("inv_freq")
+    rot_dim = int(inv_b.shape[0]) * 2 if inv_b is not None else None
+
+    attempts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    if cfg is not None and ("config" in params or not params):
+        if "device" in params:
+            attempts.append(((), {"config": cfg, "device": "cpu"}))
+        attempts.append(((), {"config": cfg}))
+        attempts.append(((cfg,), {}))
+    if rot_dim is not None:
+        attempts.append(((rot_dim,), {}))
+    if cfg is not None and "config" not in params:
+        attempts.append(((), {"config": cfg}))
+        attempts.append(((cfg,), {}))
+
+    last_err: Exception | None = None
+    for args, kw in attempts:
+        try:
+            return rot_cls(*args, **kw).to(device)
+        except (TypeError, AttributeError) as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    return rot_mod.to(device)
 
 
 def is_vision_enabled(enable_vision: bool | None = None, *, config: Any = None) -> bool:
@@ -244,28 +279,18 @@ def load_qwen35_weights(
     lm_mod = getattr(inner, "language_model", inner)
     reinit_rotary_mods: set[int] = set()
     if hasattr(lm_mod, "rotary_emb") and hasattr(lm_mod, "config"):
-        rot_cls = type(lm_mod.rotary_emb)
-        try:
-            lm_mod.rotary_emb = rot_cls(config=lm_mod.config, device="cpu").to(device)
-        except TypeError:
-            lm_mod.rotary_emb = rot_cls(lm_mod.config).to(device)
+        lm_mod.rotary_emb = _reinit_rotary_module(lm_mod.rotary_emb, lm_mod.config, device)
         reinit_rotary_mods.add(id(lm_mod.rotary_emb))
 
     vis_mod = getattr(inner, "visual", None)
     if vis_mod is not None:
+        vis_cfg = getattr(vis_mod, "config", None)
         for rot_attr in ("rotary_emb", "rotary_pos_emb"):
             vis_rot = getattr(vis_mod, rot_attr, None)
-            if vis_rot is not None:
-                rot_cls = type(vis_rot)
-                inv_b = vis_rot._buffers.get("inv_freq")
-                if inv_b is not None and inv_b.is_meta:
-                    rot_dim = int(inv_b.shape[0]) * 2
-                    try:
-                        new_rot = rot_cls(rot_dim).to(device)
-                    except TypeError:
-                        new_rot = rot_cls(config=getattr(vis_mod, "config", None)).to(device)
-                    setattr(vis_mod, rot_attr, new_rot)
-                    reinit_rotary_mods.add(id(new_rot))
+            if vis_rot is not None and any(b is not None and b.is_meta for b in vis_rot._buffers.values()):
+                new_rot = _reinit_rotary_module(vis_rot, vis_cfg, device)
+                setattr(vis_mod, rot_attr, new_rot)
+                reinit_rotary_mods.add(id(new_rot))
 
     # Materialize any other remaining meta buffers on CPU with zeros before _init_weights
     for mod in model.modules():

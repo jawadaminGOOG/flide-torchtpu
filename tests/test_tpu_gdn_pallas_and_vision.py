@@ -948,3 +948,107 @@ def test_multimodal_tree_mrope_mid_image_resume_and_w6_media_key_collision_rejec
     assert y_tp is not None
     assert any(t == "graphs" and n == "run_media" for t, n, _, _ in sent_rpcs)
 
+
+def test_silicon_bugs_vision_rotary_reinit_and_gdn_v3_smem_threshold(monkeypatch):
+    """Regression tests for v7x silicon bugs:
+    1. loader._reinit_rotary_module with config-based Qwen3_5VisionRotaryEmbedding (no AttributeError) & dim-based rotary.
+    2. gdn_flat_two_pass bypassing vllm_torchtpu pallas_v3 when T > 32768 (e.g. T=58289 kev-27b SMEM OOM guard).
+    """
+    from flide_torchtpu.loader import _reinit_rotary_module
+    from flide_torchtpu.backbones.qwen35_vision import resolve_pixels_tensor
+
+    # Bug 1a: config-based rotary (like transformers Qwen3_5VisionRotaryEmbedding(config))
+    class _ConfigRotary(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.rope_type = config.rope_parameters["rope_type"]
+            inv = 1.0 / (10000.0 ** (torch.arange(0, 8, 2).float() / 8))
+            self.register_buffer("inv_freq", inv, persistent=False)
+
+    vis_cfg = types.SimpleNamespace(rope_parameters={"rope_type": "default"})
+    with torch.device("meta"):
+        meta_cfg_rot = _ConfigRotary(vis_cfg)
+    assert meta_cfg_rot.inv_freq.is_meta
+    reinit_cfg = _reinit_rotary_module(meta_cfg_rot, vis_cfg, torch.device("cpu"))
+    assert not reinit_cfg.inv_freq.is_meta and reinit_cfg.rope_type == "default"
+    assert torch.allclose(reinit_cfg.inv_freq, _ConfigRotary(vis_cfg).inv_freq)
+
+    # Bug 1b: dim-based rotary (older Qwen2.5-VL style VisionRotaryEmbedding(dim))
+    class _DimRotary(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            inv = 1.0 / (10000.0 ** (torch.arange(0, dim, 2).float() / dim))
+            self.register_buffer("inv_freq", inv, persistent=False)
+
+    with torch.device("meta"):
+        meta_dim_rot = _DimRotary(8)
+    assert meta_dim_rot.inv_freq.is_meta
+    reinit_dim = _reinit_rotary_module(meta_dim_rot, vis_cfg, torch.device("cpu"))
+    assert not reinit_dim.inv_freq.is_meta and reinit_dim.inv_freq.shape == (4,)
+
+    # Bug 1c: resolve_pixels_tensor with uint8 pixel_images_u8 + pixel_resize (CPU bicubic before device transfer)
+    img_u8 = torch.randint(0, 256, (3, 20, 20), dtype=torch.uint8)
+    vis_u8 = {
+        "pixel_images_u8": [img_u8],
+        "pixel_resize": [(16, 16)],
+        "pixel_patch": (4, 2, 2),
+        "pixel_scale": (torch.tensor(127.5), torch.tensor(127.5)),
+    }
+    px_res = resolve_pixels_tensor(vis_u8, "pixel_values", torch.device("cpu"))
+    assert px_res.shape == (16, 3 * 2 * 4 * 4) and px_res.dtype == torch.float32
+
+    # Bug 2: gdn_flat_two_pass SMEM guard at T > 32768 (e.g. T=58289 kev-27b)
+    called: list[str] = []
+
+    def _fake_v3_op(qkv, *args):
+        del args
+        called.append(f"v3:{qkv.shape[0]}")
+        return torch.zeros(qkv.shape[0], 4, 8, dtype=qkv.dtype)
+
+    def _fake_while_op(qkv, *args):
+        del args
+        called.append(f"while:{qkv.shape[0]}")
+        return torch.ones(qkv.shape[0], 4, 8, dtype=qkv.dtype)
+
+    monkeypatch.setattr(gdn_mod, "is_tpu_device", lambda _d: True)
+    monkeypatch.setattr(gdn_mod, "has_vllm_torchtpu_gdn", lambda: True)
+    monkeypatch.setattr(gdn_mod, "_VLLM_V3_OP_IDS", {id(_fake_v3_op)})
+    monkeypatch.setattr(
+        gdn_mod,
+        "_get_tpu_gdn_op",
+        lambda n_kq, n_v, d_k, d_v, k, use_pallas_v3: _fake_v3_op if use_pallas_v3 else _fake_while_op,
+    )
+
+    n_kq, n_v, d_k, d_v, K = 2, 4, 8, 8, 4
+    cd = 2 * n_kq * d_k + n_v * d_v
+    cw = torch.zeros(cd, 1, K)
+    alog = torch.zeros(n_v)
+    dtb = torch.zeros(n_v)
+    z1 = torch.zeros(1, dtype=torch.int32)
+    z2 = torch.zeros(2, dtype=torch.int32)
+
+    # T = 20480 (<= 32768) keeps pre-bound v3 op unchanged
+    y_small = gdn_mod.gdn_flat_two_pass(
+        torch.empty(20480, cd), torch.empty(20480, n_v), torch.empty(20480, n_v),
+        cw, None, alog, dtb, z2, z1, z1, z2, z1, z1, z1,
+        n_kq, n_v, d_k, d_v, tpu_op=_fake_v3_op,
+    )
+    assert y_small.shape == (20480, n_v, d_v) and called[-1] == "v3:20480"
+
+    # T = 58289 (> 32768) bypasses pre-bound v3 op -> routes to SMEM-safe while op!
+    y_large = gdn_mod.gdn_flat_two_pass(
+        torch.empty(58289, cd), torch.empty(58289, n_v), torch.empty(58289, n_v),
+        cw, None, alog, dtb, z2, z1, z1, z2, z1, z1, z1,
+        n_kq, n_v, d_k, d_v, tpu_op=_fake_v3_op,
+    )
+    assert y_large.shape == (58289, n_v, d_v) and called[-1] == "while:58289"
+
+    # T = 58289 with tpu_op=None also bypasses v3 cleanly
+    _ = gdn_mod.gdn_flat_two_pass(
+        torch.empty(58289, cd), torch.empty(58289, n_v), torch.empty(58289, n_v),
+        cw, None, alog, dtb, z2, z1, z1, z2, z1, z1, z1,
+        n_kq, n_v, d_k, d_v, tpu_op=None,
+    )
+    assert called[-1] == "while:58289"
+
+

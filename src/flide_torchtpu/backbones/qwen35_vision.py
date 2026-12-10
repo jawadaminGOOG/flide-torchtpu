@@ -503,20 +503,36 @@ class TpuVisionTower(nn.Module):
             mode=self.interpolation_mode,
             align_corners=self.interpolation_align_corners,
         ).to(device=device)
+        cos = sin = None
         if self._hf_rotary is not None:
             pos_ids = vision_position_ids(grid_thw.to(device), self.spatial_merge_size)
             dummy = torch.zeros(1, device=device, dtype=self.dtype)
-            cos, sin = self._hf_rotary(dummy, pos_ids)
-            cos = cos.float().contiguous()
-            sin = sin.float().contiguous()
-        else:
-            cos, sin = vision_rotary_cos_sin(
-                grid_thw,
-                head_dim=self.head_dim,
-                spatial_merge_size=self.spatial_merge_size,
-                theta=self.rope_theta,
-                device=device,
-            )
+            try:
+                res = self._hf_rotary(dummy, pos_ids)
+                if isinstance(res, tuple) and len(res) == 2 and res[0].shape == (pos_ids.shape[0], self.head_dim):
+                    cos = res[0].float().contiguous()
+                    sin = res[1].float().contiguous()
+            except (TypeError, ValueError, RuntimeError):
+                pass
+        if cos is None or sin is None:
+            inv_freq_buf = getattr(self._hf_rotary, "inv_freq", None) if self._hf_rotary is not None else None
+            if inv_freq_buf is not None and not inv_freq_buf.is_meta and inv_freq_buf.ndim == 1:
+                pos_ids = vision_position_ids(grid_thw.to(device), self.spatial_merge_size)
+                inv_f = inv_freq_buf.to(device=device, dtype=torch.float32)
+                freqs = torch.cat(
+                    [torch.outer(pos_ids[:, 0].float(), inv_f), torch.outer(pos_ids[:, 1].float(), inv_f)], dim=-1
+                )
+                emb = torch.cat([freqs, freqs], dim=-1)
+                cos = emb.cos().contiguous()
+                sin = emb.sin().contiguous()
+            else:
+                cos, sin = vision_rotary_cos_sin(
+                    grid_thw,
+                    head_dim=self.head_dim,
+                    spatial_merge_size=self.spatial_merge_size,
+                    theta=self.rope_theta,
+                    device=device,
+                )
         seg_mask, _ = build_segment_attention_mask(grid_thw, device)
         return pos, cos, sin, seg_mask
 
@@ -537,7 +553,8 @@ class TpuVisionTower(nn.Module):
         for blk in self.blocks:
             x = F.layer_norm(h, (h.shape[-1],), blk.norm1.weight, blk.norm1.bias, blk.norm1.eps)
             attn = blk.attn
-            qkv = F.linear(x, attn.qkv.weight, attn.qkv.bias).view(n, 3, attn.num_heads, attn.head_dim)
+            hd = int(getattr(attn, "head_dim", self.head_dim))
+            qkv = F.linear(x, attn.qkv.weight, attn.qkv.bias).view(n, 3, attn.num_heads, hd)
             q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
             q, k = apply_vision_rope(q, k, cos, sin)
             q_h = q.transpose(0, 1).unsqueeze(0)  # [1, H, N, D]
@@ -548,7 +565,7 @@ class TpuVisionTower(nn.Module):
                 k_h,
                 v_h,
                 attn_mask=seg_mask,
-                scale=float(attn.scaling),
+                scale=float(getattr(attn, "scaling", hd ** -0.5)),
             )
             o = o_h[0].transpose(0, 1).reshape(n, -1)
             d = F.linear(o, attn.proj.weight, attn.proj.bias)
@@ -690,16 +707,21 @@ class TpuVisionTower(nn.Module):
 
 
 def resolve_pixels_tensor(v: dict[str, Any], pix: str, device: torch.device) -> torch.Tensor:
-    """Resolve a request's vision pixel patches onto `device`, matching `Flide`'s `vision.pixels`."""
+    """Resolve a request's vision pixel patches onto `device`, matching `Flide`'s `vision.pixels`.
+
+    Performs antialiased bicubic `uint8` resize on CPU before transferring to TPU so it matches
+    PyTorch's exact CPU resize bits and avoids unsupported `uint8` bicubic ops on TPU.
+    """
     imgs = v.get("pixel_images_u8") if pix == "pixel_values" else None
     if imgs is not None:
         sizes = v.get("pixel_resize") or [None] * len(imgs)
         parts = []
         for x, s in zip(imgs, sizes):
-            xt = x.to(device)
+            xt = x
             if s is not None and tuple(s) != tuple(xt.shape[-2:]):
+                xt = xt.to(device="cpu")
                 xt = F.interpolate(xt[None], size=tuple(s), mode="bicubic", align_corners=False, antialias=True)[0]
-            parts.append(patchify(xt, *v["pixel_patch"]))
+            parts.append(patchify(xt.to(device), *v["pixel_patch"]))
         u8 = torch.cat(parts, dim=0)
     else:
         u8 = v.get(pix + "_u8")
