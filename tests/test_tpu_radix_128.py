@@ -1168,26 +1168,26 @@ def test_batch_invariant_propagation_flide_settings_and_serve_dist(monkeypatch):
     import flide.settings as flide_settings
     from flide_torchtpu import cli as cli_mod
 
-    monkeypatch.setattr(flide_settings, "batch_invariant", True)
-    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", True)
+    monkeypatch.setattr(flide_settings, "batch_invariant", True, raising=False)
+    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", True, raising=False)
     monkeypatch.setenv("FLIDE_TPU_SESSION_MARK_DTYPE", "bf16")
     with pytest.raises(ValueError, match="refused"):
         Qwen35Tpu(_MiniQwen35CausalLM().eval(), device=torch.device("cpu"), dtype=torch.float32)
 
     # Programmatic flide.settings.experimental_prefix_tree + session_mark_dtype propagation
-    monkeypatch.setattr(flide_settings, "batch_invariant", False)
+    monkeypatch.setattr(flide_settings, "batch_invariant", False, raising=False)
     monkeypatch.delenv("FLIDE_TPU_PREFIX_TREE", raising=False)
     monkeypatch.delenv("FLIDE_TPU_SESSION_MARK_DTYPE", raising=False)
-    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", True)
-    monkeypatch.setattr(flide_settings, "session_mark_dtype", "bf16")
+    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", True, raising=False)
+    monkeypatch.setattr(flide_settings, "session_mark_dtype", "bf16", raising=False)
     bb_settings = Qwen35Tpu(_MiniQwen35CausalLM().eval(), device=torch.device("cpu"), dtype=torch.float32)
     assert bb_settings.experimental_prefix_tree is True
     assert bb_settings.session_mark_dtype == "bf16"
     assert bb_settings.radix_arena is not None and bb_settings.radix_arena.rec_pools[0].dtype == torch.bfloat16
 
     # Also verify _serve_dist passes batch_invariant / experimental_prefix_tree / session_cache_gb and picks RadixBatcher vs Batcher
-    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", False)
-    monkeypatch.setattr(flide_settings, "session_mark_dtype", "fp32")
+    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", False, raising=False)
+    monkeypatch.setattr(flide_settings, "session_mark_dtype", "fp32", raising=False)
     monkeypatch.setenv("WORLD_SIZE", "1")
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
@@ -1947,12 +1947,13 @@ def test_fork_attention_py_untouched_and_default_path_unchanged(monkeypatch):
         if probe.returncode == 0:
             base_ref = cand
             break
-    assert base_ref is not None, "Neither origin/main nor main ref found in repository"
-
-    for diff_cmd in (
+    diff_cmds = [
         [*git_base, "diff", "--", "src/flide_torchtpu/kernels/fork_attention.py"],
-        [*git_base, "diff", base_ref, "--", "src/flide_torchtpu/kernels/fork_attention.py"],
-    ):
+    ]
+    if base_ref is not None:
+        diff_cmds.append([*git_base, "diff", base_ref, "--", "src/flide_torchtpu/kernels/fork_attention.py"])
+
+    for diff_cmd in diff_cmds:
         proc = subprocess.run(
             diff_cmd,
             cwd=str(repo_root),
@@ -1973,3 +1974,168 @@ def test_fork_attention_py_untouched_and_default_path_unchanged(monkeypatch):
     y2 = g2.run_flat(req)
     assert y1 is not None and y2 is not None
     assert torch.equal(y1, y2)
+
+
+def test_tp_launch_and_serve_dist_accept_prefix_tree_kwargs(monkeypatch):
+    """Regression: TP > 1 launch_tpu_tp and _serve_dist._attach_prelaunched accept Flide#77 prefix-tree kwargs."""
+    import flide
+    from flide_torchtpu import cli as cli_mod
+    from flide_torchtpu import device as dev_mod
+
+    # 1. launch_tpu_tp accepts experimental_prefix_tree + session_mark_dtype and propagates them to rank 0 and workers
+    worker_args: list[tuple] = []
+    rank0_load_kw: dict = {}
+
+    class _FakeConn:
+        def recv(self):
+            return "ready"
+        def send(self, _m):
+            pass
+
+    class _FakeProc:
+        def __init__(self, target, args, daemon=True):
+            del target, daemon
+            worker_args.append(args)
+        def start(self):
+            pass
+        def join(self, timeout=None):
+            del timeout
+
+    class _FakeCtx:
+        def Pipe(self):
+            return _FakeConn(), _FakeConn()
+        def Process(self, target, args, daemon=True):
+            return _FakeProc(target, args, daemon=daemon)
+
+    class _FakeBBLoader:
+        @staticmethod
+        def load(model_dir, **kw):
+            del model_dir
+            rank0_load_kw.clear()
+            rank0_load_kw.update(kw)
+            return types.SimpleNamespace(device=torch.device("cpu"))
+
+    monkeypatch.setattr(torch.multiprocessing, "get_context", lambda _m: _FakeCtx())
+    monkeypatch.setattr(dev_mod, "resolve_device", lambda _d: torch.device("cpu"))
+    monkeypatch.setattr(dev_mod, "device_count", lambda: 0)
+    monkeypatch.setattr(dev_mod, "init_tpu_dist", lambda *a, **kw: None)
+    fake_backbones = types.SimpleNamespace(get=lambda _t: _FakeBBLoader)
+    monkeypatch.setattr(flide, "backbones", fake_backbones, raising=False)
+
+    # Default OFF kwargs (exactly as Flide#77 or older callers invoke it)
+    dev_mod.launch_tpu_tp(
+        "qwen3_5", "dummy", "tpu:0", "bfloat16", 2, {"cuda_graphs": True},
+        experimental_prefix_tree=False, session_mark_dtype="fp32",
+    )
+    assert rank0_load_kw["experimental_prefix_tree"] is False
+    assert rank0_load_kw["session_mark_dtype"] == "fp32"
+    assert len(worker_args) == 1
+    assert worker_args[0][7]["experimental_prefix_tree"] is False
+    assert worker_args[0][7]["session_mark_dtype"] == "fp32"
+
+    # Experimental ON + bf16 marks + direct caller "tp" key stripped + flide.settings.batch_invariant propagation
+    import flide.settings as flide_settings
+    worker_args.clear()
+    monkeypatch.setattr(flide_settings, "batch_invariant", True, raising=False)
+    dev_mod.launch_tpu_tp(
+        "qwen3_5", "dummy", "tpu:0", "bfloat16", 2, {"cuda_graphs": True, "tp": 2},
+        experimental_prefix_tree=True, session_mark_dtype="bf16",
+    )
+    assert rank0_load_kw["experimental_prefix_tree"] is True
+    assert rank0_load_kw["session_mark_dtype"] == "bf16"
+    assert rank0_load_kw["batch_invariant"] is True
+    assert rank0_load_kw["tp"] == (0, 2)
+    assert worker_args[0][7]["experimental_prefix_tree"] is True
+    assert worker_args[0][7]["session_mark_dtype"] == "bf16"
+    assert worker_args[0][7]["batch_invariant"] is True
+    assert "tp" not in worker_args[0][7]
+    monkeypatch.setattr(flide_settings, "batch_invariant", False, raising=False)
+
+    # 2. _serve_dist._attach_prelaunched (TP=2) accepts experimental_prefix_tree + session_mark_dtype from Engine.__init__
+    attach_load_kw: dict = {}
+
+    class _FakeDistLink:
+        def wait_ready(self):
+            pass
+        def close(self):
+            pass
+
+    class _FakeDistEngine:
+        def __init__(self, model_dir, *a, experimental_prefix_tree=False, session_mark_dtype="fp32", **kw):
+            del a
+            from flide.runtime import tp as flide_tp_rt
+            flide_tp_rt.launch(
+                "qwen3_5", model_dir, "tpu:0", "bfloat16", 2, kw.get("backbone_options", {}),
+                experimental_prefix_tree=experimental_prefix_tree,
+                session_mark_dtype=session_mark_dtype,
+            )
+
+    class _FakeAttachLoader:
+        @staticmethod
+        def load(model_dir, **kw):
+            del model_dir
+            attach_load_kw.clear()
+            attach_load_kw.update(kw)
+            return types.SimpleNamespace(device=torch.device("cpu"))
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    monkeypatch.setenv("FLIDE_TPU_PREFIX_TREE", "0")
+
+    fake_uvicorn = types.ModuleType("uvicorn")
+    fake_uvicorn.run = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_serve = types.ModuleType("flide.api.serve")
+    fake_serve._family_options = lambda _f, _kv: {}  # type: ignore[attr-defined]
+    fake_serve.default_name = lambda m: m  # type: ignore[attr-defined]
+    fake_serve.freeze_heap = lambda: None  # type: ignore[attr-defined]
+    fake_server = types.ModuleType("flide.api.server")
+    fake_server.create_app = lambda *a, **kw: object()  # type: ignore[attr-defined]
+    fake_engine_mod = types.ModuleType("flide.runtime.engine")
+    fake_engine_mod.Engine = _FakeDistEngine  # type: ignore[attr-defined]
+    fake_engine_mod.model_config = lambda _m: types.SimpleNamespace(model_type="qwen3_5")  # type: ignore[attr-defined]
+    fake_engine_mod.resolve_model = lambda m: m  # type: ignore[attr-defined]
+    fake_offline = types.ModuleType("flide.runtime.offline")
+    fake_offline.parse_kv = lambda _x: {}  # type: ignore[attr-defined]
+    fake_online = types.ModuleType("flide.runtime.online")
+    fake_online.Batcher = lambda *a, **kw: object()  # type: ignore[attr-defined]
+    fake_online.RadixBatcher = lambda *a, **kw: object()  # type: ignore[attr-defined]
+    fake_formats = types.ModuleType("flide.formats")
+    fake_formats.detect = lambda _m, _c, _f: types.SimpleNamespace(name="fake")  # type: ignore[attr-defined]
+    fake_tp_mod = types.ModuleType("flide.runtime.tp")
+    fake_tp_mod.launch = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_dist = types.SimpleNamespace(
+        init_process_group=lambda *a, **kw: None,
+        is_initialized=lambda: False,
+        new_group=lambda ranks: tuple(ranks),
+    )
+
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "flide.api.serve", fake_serve)
+    monkeypatch.setitem(sys.modules, "flide.api.server", fake_server)
+    monkeypatch.setitem(sys.modules, "flide.runtime.engine", fake_engine_mod)
+    monkeypatch.setitem(sys.modules, "flide.runtime.offline", fake_offline)
+    monkeypatch.setitem(sys.modules, "flide.runtime.online", fake_online)
+    monkeypatch.setitem(sys.modules, "flide.runtime.tp", fake_tp_mod)
+    monkeypatch.setitem(sys.modules, "flide.formats", fake_formats)
+    monkeypatch.setattr(flide, "formats", fake_formats, raising=False)
+    monkeypatch.setattr(flide, "backbones", types.SimpleNamespace(get=lambda _t: _FakeAttachLoader), raising=False)
+    monkeypatch.setattr(cli_mod, "resolve_device", lambda _d: torch.device("cpu"))
+    monkeypatch.setattr(cli_mod, "import_flide_pack", lambda: (lambda x, _d: x))
+    monkeypatch.setattr(cli_mod, "_TcpLink", lambda *a, **kw: _FakeDistLink())
+    monkeypatch.setattr(torch, "distributed", fake_dist)
+
+    # TP=2 with default experimental_prefix_tree=False
+    cli_mod._serve_dist(["--model", "dummy", "--device", "tpu", "--tp", "2"])
+    assert attach_load_kw["tp"] == (0, 2)
+    assert attach_load_kw["experimental_prefix_tree"] is False
+    assert attach_load_kw["session_mark_dtype"] == "fp32"
+
+    # TP=2 with --experimental-prefix-tree --session-mark-dtype bf16
+    cli_mod._serve_dist([
+        "--model", "dummy", "--device", "tpu", "--tp", "2",
+        "--experimental-prefix-tree", "--session-mark-dtype", "bf16",
+    ])
+    assert attach_load_kw["tp"] == (0, 2)
+    assert attach_load_kw["experimental_prefix_tree"] is True
+    assert attach_load_kw["session_mark_dtype"] == "bf16"

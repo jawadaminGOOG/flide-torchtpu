@@ -598,9 +598,23 @@ def _serve_dist(argv: list[str]) -> None:
             flide_tp_mod = flide_tp
             orig_tp_launch = flide_tp.launch
 
-            def _attach_prelaunched(model_type, mdir, device_s, dtype_s, size_i, opts_d):
-                del size_i
-                opts = {k: v for k, v in opts_d.items() if k != "tp_group"}
+            def _attach_prelaunched(
+                model_type,
+                mdir,
+                device_s,
+                dtype_s,
+                size_i,
+                opts_d,
+                experimental_prefix_tree: bool | None = None,
+                session_mark_dtype: str | None = None,
+                **_extra,
+            ):
+                del size_i, _extra
+                opts = {k: v for k, v in opts_d.items() if k not in ("tp", "tp_group")}
+                if experimental_prefix_tree is not None and "experimental_prefix_tree" not in opts:
+                    opts["experimental_prefix_tree"] = bool(experimental_prefix_tree)
+                if session_mark_dtype is not None and "session_mark_dtype" not in opts:
+                    opts["session_mark_dtype"] = str(session_mark_dtype)
                 local = backbones.get(model_type).load(
                     mdir,
                     device=device_s,
