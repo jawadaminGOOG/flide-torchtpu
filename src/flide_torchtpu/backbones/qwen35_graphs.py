@@ -10,6 +10,7 @@ requests into one static-bucket XLA compiled step:
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import logging
 import os
 import time
@@ -22,6 +23,7 @@ from ..device import configure_dynamo_for_tpu, is_tpu_device, synchronize
 from ..radix_arena import TPU_PAGE, is_prefix_tree_enabled
 
 log = logging.getLogger("flide_torchtpu.graphs")
+_DYNAMO_LIMIT_CTX: ContextVar[int] = ContextVar("flide_tpu_dynamo_limit", default=0)
 
 TPU_FLAT_LADDER: tuple[int, ...] = (
     256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 10240, 12288, 16384, 20480
@@ -93,8 +95,12 @@ class TpuRequestGraphs:
         self._tree_compiled_fn = None
         self._tree_media_compiled_fn = None
 
+        self._dynamo_cache_limit = 0
+
         if is_tpu_device(self.device):
-            configure_dynamo_for_tpu(cache_limit=128 if self.experimental_prefix_tree else 64)
+            self._dynamo_cache_limit = 128 if self.experimental_prefix_tree else 64
+            configure_dynamo_for_tpu(cache_limit=self._dynamo_cache_limit)
+            _DYNAMO_LIMIT_CTX.set(max(_DYNAMO_LIMIT_CTX.get(), self._dynamo_cache_limit))
             self._compiled_fn = torch.compile(self._forward_step, backend="tpu", dynamic=False)
             self._media_compiled_fn = torch.compile(self._forward_media_step, backend="tpu", dynamic=False)
             self._tree_compiled_fn = torch.compile(self._forward_tree_step, backend="tpu", dynamic=False)
@@ -104,6 +110,16 @@ class TpuRequestGraphs:
             self._media_compiled_fn = self._forward_media_step
             self._tree_compiled_fn = self._forward_tree_step
             self._tree_media_compiled_fn = self._forward_tree_media_step
+
+    def _ensure_dynamo_limit(self) -> None:
+        """Apply Dynamo cache/recompile limits in the active thread/context.
+
+        PyTorch 2.13+ stores `torch._dynamo.config` in `ContextVar`s, so limits set on
+        the main thread during `__init__` do not carry into `Batcher._loop` worker threads.
+        """
+        if self._dynamo_cache_limit and _DYNAMO_LIMIT_CTX.get() < self._dynamo_cache_limit:
+            configure_dynamo_for_tpu(cache_limit=self._dynamo_cache_limit)
+            _DYNAMO_LIMIT_CTX.set(self._dynamo_cache_limit)
 
     @property
     def radix_arena(self):
@@ -356,6 +372,7 @@ class TpuRequestGraphs:
         kind, T = shape
         if kind != "flat":
             return False
+        self._ensure_dynamo_limit()
         t0 = time.perf_counter()
         try:
             # Warmup with a valid dummy request containing 1 prefix + 2 branches so both passes compile
@@ -482,6 +499,7 @@ class TpuRequestGraphs:
         pos3_t = torch.from_numpy(pos3_np).to(dev)
         return (h_emb, pos3_t, *rest), nread
 
+    @torch.inference_mode()
     def capture_tree(
         self,
         log_fn=None,
@@ -492,6 +510,7 @@ class TpuRequestGraphs:
         """Initialize `TPURadixKVArena` and pre-warm ALL configured tree rungs up to `max_tokens` on TPU."""
         if not self.experimental_prefix_tree:
             return
+        self._ensure_dynamo_limit()
         if getattr(self.bb, "radix_arena", None) is None and hasattr(self.bb, "init_radix_arena"):
             self.bb.init_radix_arena()
         if (
@@ -564,6 +583,7 @@ class TpuRequestGraphs:
             return None
         if not hasattr(self.bb, "forward_tree"):
             return None
+        self._ensure_dynamo_limit()
         eff_vision = vision
         if eff_vision is None and media is not None:
             if isinstance(media, (list, tuple)) and any(self._is_vision_dict(m) for m in media):
@@ -627,6 +647,7 @@ class TpuRequestGraphs:
     ) -> torch.Tensor | None:
         if self._has_unsupported_branch_media(media):
             return None
+        self._ensure_dynamo_limit()
         if self.experimental_prefix_tree and self.radix_arena is not None:
             out_tree = self.run_tree(
                 reqs,

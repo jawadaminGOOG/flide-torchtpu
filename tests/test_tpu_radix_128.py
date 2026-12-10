@@ -2169,3 +2169,59 @@ def test_r_max_capped_per_bucket_in_flat_and_tree(monkeypatch):
     assert bb._last_tree_bucket is not None
     assert bb._last_tree_bucket[0] == 64 and bb._last_tree_bucket[3] == 64
 
+
+def test_capture_tree_inference_mode_and_worker_thread_dynamo_limit(monkeypatch):
+    """capture_tree runs under inference_mode and run_tree/run_flat apply Dynamo limits on worker threads.
+
+    Prevents TP>1 rank-0 vs rank-1 Dynamo guard mismatch (GLOBAL_STATE changed: grad_mode) and
+    worker-thread recompile_limit=8 eager fallback that deadlocks tpu_dist collectives.
+    """
+    import threading
+    import torch._dynamo as dynamo
+    from flide_torchtpu.backbones import qwen35_graphs as qg_mod
+
+    monkeypatch.setenv("FLIDE_TPU_PREFIX_TREE", "1")
+    bb = build_mini_backbone(seed=149)
+    monkeypatch.setattr(qg_mod, "is_tpu_device", lambda _d: True)
+    monkeypatch.setattr(qg_mod, "synchronize", lambda _d: None)
+    monkeypatch.setattr(torch, "compile", lambda fn, **_kw: fn)
+
+    g = TpuRequestGraphs(bb, flat_ladder=(64, 256))
+    assert g._dynamo_cache_limit == 128
+
+    # 1. capture_tree must invoke _tree_compiled_fn inside torch.inference_mode() even when caller has grad enabled.
+    seen_modes: list[tuple[bool, bool]] = []
+
+    def _probe_step(*args):
+        seen_modes.append((torch.is_inference_mode_enabled(), torch.is_grad_enabled()))
+        return g._forward_tree_step(*args)
+
+    monkeypatch.setattr(g, "_tree_compiled_fn", _probe_step)
+    with torch.enable_grad():
+        assert torch.is_grad_enabled() and not torch.is_inference_mode_enabled()
+        g.capture_tree(rungs=[64])
+    assert ("tree", 64) in g.graphs
+    assert seen_modes == [(True, False)], f"Expected (inference_mode=True, grad=False), got {seen_modes}"
+
+    # 2. Calling run_flat -> run_tree from a fresh Batcher-like worker thread raises per-thread Dynamo limits.
+    worker_limits: dict[str, int] = {}
+    worker_err: list[BaseException] = []
+
+    def _worker():
+        try:
+            out = g.run_flat([([10, 11, 12, 13], [[20, 21], [22, 23]])])
+            assert out is not None and out.shape[0] == 2
+            worker_limits["cache_size_limit"] = int(dynamo.config.cache_size_limit)
+            if hasattr(dynamo.config, "recompile_limit"):
+                worker_limits["recompile_limit"] = int(dynamo.config.recompile_limit)
+        except BaseException as exc:
+            worker_err.append(exc)
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    t.join()
+    assert not worker_err, worker_err
+    assert seen_modes == [(True, False), (True, False)]
+    assert worker_limits["cache_size_limit"] >= 128
+    if "recompile_limit" in worker_limits:
+        assert worker_limits["recompile_limit"] >= 128
