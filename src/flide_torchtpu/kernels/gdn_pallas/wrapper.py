@@ -106,6 +106,7 @@ def fused_tree_conv1d_gdn_pallas(
     )
 
     n_active = n_segs[0] if getattr(n_segs, "ndim", 0) > 0 else jnp.int32(n_segs)
+    pool_size = min(int(conv_pool.shape[0]), int(rec_pool.shape[0]))
     meta = build_tree_gdn_metadata(
         seg_cu,
         seg_lens,
@@ -114,6 +115,7 @@ def fused_tree_conv1d_gdn_pallas(
         write_state_indices,
         skip_writeback,
         num_tokens=T,
+        pool_size=pool_size,
         chunk_size=cfg.chunk_size,
         snapshot_every=cfg.snapshot_every,
         snapshot_slots=snapshot_slots if cfg.snapshot_every > 0 else None,
@@ -202,6 +204,7 @@ def fused_tree_conv1d_gdn_pallas(
                     hg=hg_i,
                     is_first=is_first,
                     read_slot=read_slot,
+                    cfg=cfg,
                     dma_sem=dma_sem,
                 )
 
@@ -254,6 +257,7 @@ def fused_tree_conv1d_gdn_pallas(
                     hg=hg_i,
                     write_slot=write_slot,
                     ckpt_slot=ckpt_slot,
+                    cfg=cfg,
                     mark_dtype=cfg.mark_dtype,
                     dma_sem=dma_sem,
                 )
@@ -304,6 +308,7 @@ def fused_tree_conv1d_gdn_pallas(
             input_output_aliases={8: 0, 9: 1, 10: 2},
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel",),
+                vmem_limit_bytes=cfg.compiler_vmem_limit_bytes,
             ),
             interpret=interpret,
             name=cfg.kernel_name(),

@@ -70,15 +70,18 @@ def build_tree_gdn_metadata(
     skip_writeback,
     *,
     num_tokens: int,
+    pool_size: int,
     chunk_size: int = 64,
     snapshot_every: int = 0,
     snapshot_slots=None,
 ) -> TreeGDNMetadata:
-    """Build static-shape JAX `TreeGDNMetadata` mapping tile `p_id` to segment/DMA fields."""
+    """Build static-shape JAX `TreeGDNMetadata` mapping tile `p_id` to sanitized segment/DMA fields."""
     import jax.numpy as jnp
 
     s_max = int(seg_lens.shape[0])
     max_tiles = max(1, (int(num_tokens) + chunk_size - 1) // chunk_size + s_max)
+    max_tok = int(num_tokens)
+    p_size = int(pool_size)
 
     n_active = n_segs[0] if getattr(n_segs, "ndim", 0) > 0 else jnp.int32(n_segs)
     n_active = jnp.maximum(n_active.astype(jnp.int32), jnp.int32(0))
@@ -99,11 +102,16 @@ def build_tree_gdn_metadata(
 
     seg_starts = seg_cu[:s_max].astype(jnp.int32)
     raw_r_base = seg_starts[p_id_to_seg_idx] + p_id_to_local_tile * chunk_size
-    seg_end = seg_starts[p_id_to_seg_idx] + active_lens[p_id_to_seg_idx]
-    raw_r_size = jnp.maximum(jnp.minimum(seg_end - raw_r_base, chunk_size), 0)
+    seg_end = jnp.minimum(seg_starts[p_id_to_seg_idx] + active_lens[p_id_to_seg_idx], max_tok)
+    base_in_bounds = (raw_r_base >= 0) & (raw_r_base < max_tok)
+    raw_r_size = jnp.where(
+        base_in_bounds,
+        jnp.maximum(jnp.minimum(seg_end - raw_r_base, chunk_size), 0),
+        0,
+    )
 
-    valid_tile = all_tiles < total_tiles
-    r_base = jnp.where(valid_tile, raw_r_base, 0).astype(jnp.int32)
+    valid_tile = (all_tiles < total_tiles) & base_in_bounds & (raw_r_size > 0)
+    r_base = jnp.where(valid_tile, jnp.clip(raw_r_base, 0, max(max_tok - 1, 0)), 0).astype(jnp.int32)
     r_size = jnp.where(valid_tile, raw_r_size, 0).astype(jnp.int32)
 
     is_first_b = valid_tile & (p_id_to_local_tile == 0)
@@ -113,11 +121,17 @@ def build_tree_gdn_metadata(
     write_arr = write_state_indices.astype(jnp.int32)
     skip_arr = skip_writeback.astype(jnp.bool_)
 
-    read_slot = jnp.where(is_first_b, jnp.maximum(read_arr[p_id_to_seg_idx], 0), 0).astype(jnp.int32)
+    raw_read = read_arr[p_id_to_seg_idx]
+    read_slot = jnp.where(
+        is_first_b & (raw_read > 0) & (raw_read < p_size),
+        raw_read,
+        0,
+    ).astype(jnp.int32)
     tile_skip = skip_arr[p_id_to_seg_idx]
+    raw_write = write_arr[p_id_to_seg_idx]
     write_slot = jnp.where(
-        is_last_b & (~tile_skip) & (r_size > 0),
-        jnp.maximum(write_arr[p_id_to_seg_idx], 0),
+        is_last_b & (~tile_skip) & (r_size > 0) & (raw_write > 0) & (raw_write < p_size),
+        raw_write,
         0,
     ).astype(jnp.int32)
 
@@ -133,7 +147,13 @@ def build_tree_gdn_metadata(
         snap_k = (tile_end_off // snapshot_every) - 1
         safe_snap_k = jnp.clip(snap_k, 0, max_snaps - 1)
         cand_slot = snapshot_slots.astype(jnp.int32)[p_id_to_seg_idx, safe_snap_k]
-        valid_ckpt = is_ckpt_boundary & (snap_k >= 0) & (snap_k < max_snaps) & (cand_slot > 0)
+        valid_ckpt = (
+            is_ckpt_boundary
+            & (snap_k >= 0)
+            & (snap_k < max_snaps)
+            & (cand_slot > 0)
+            & (cand_slot < p_size)
+        )
         ckpt_slots = jnp.where(valid_ckpt, cand_slot, 0).astype(jnp.int32)
         ckpt_offsets = jnp.where(valid_ckpt, tile_end_off, 0).astype(jnp.int32)
     else:

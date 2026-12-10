@@ -108,7 +108,7 @@ def select_head_group_size(
             )
         return hg
 
-    max_hg = MAX_HEAD_GROUP_LARGE_MODEL if num_v_heads >= 32 else num_v_heads
+    max_hg = min(MAX_HEAD_GROUP_LARGE_MODEL, num_v_heads) if num_v_heads > MAX_HEAD_GROUP_LARGE_MODEL else num_v_heads
     candidates = [
         hg
         for hg in range(min(max_hg, num_v_heads), v_per_kq - 1, -1)
@@ -257,6 +257,16 @@ class GDNConfig:
             mark_dtype=self.mark_dtype,
             num_lanes=self.num_lanes,
         )
+
+    @property
+    def compiler_vmem_limit_bytes(self) -> int:
+        """Explicit VMEM limit passed to Mosaic `CompilerParams` (headroom above estimated usage)."""
+        return max(int(self.vmem_budget_bytes), 32 * 1024 * 1024)
+
+    @property
+    def zero_copy_conv_pool(self) -> bool:
+        """True when `d_k` and `d_v` are exact lane multiples so `conv_pool` slices zero-copy in HBM."""
+        return self.d_k == self.d_k_pad and self.d_v == self.d_v_pad
 
     def kernel_name(self) -> str:
         return (

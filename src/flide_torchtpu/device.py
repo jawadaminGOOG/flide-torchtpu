@@ -210,6 +210,7 @@ MIRRORED_BACKBONE_CALLS = {
 MIRRORED_GRAPH_CALLS = {
     "run",
     "run_flat",
+    "run_media",
     "run_tree",
     "capture",
     "capture_all",

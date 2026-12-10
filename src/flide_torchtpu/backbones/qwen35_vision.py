@@ -615,6 +615,19 @@ class TpuVisionTower(nn.Module):
         runner, _ = entry
         return runner(pix_dev)
 
+    def has_cached_embedding(self, media_digest: bytes, grid_thw: tuple[int, ...]) -> bool:
+        """Read-only residency check in `self.embedding_cache` (does not alter hit/miss counters)."""
+        key = (bytes(media_digest), tuple(int(v) for v in grid_thw))
+        cache = self.embedding_cache
+        lock = getattr(cache, "_lock", None)
+        entries = getattr(cache, "_entries", None)
+        if entries is None:
+            return False
+        if lock is not None:
+            with lock:
+                return key in entries
+        return key in entries
+
     @torch.inference_mode()
     def encode_images_cached(
         self,

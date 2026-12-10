@@ -95,11 +95,20 @@ def pack_head_vec_for_groups(vec, cfg: GDNConfig):
 
 
 def pack_conv_pool_for_groups(conv_pool, cfg: GDNConfig):
-    """Pack `[pool_size, K-1, conv_dim]` -> `[pool_size, num_hg, K-1, 1, group_conv_dim]` float32."""
+    """Prepare `conv_pool` `[pool_size, K-1, conv_dim]` for Pallas HBM DMA.
+
+    When `cfg.zero_copy_conv_pool` is True (all real TPU models where `d_k` and `d_v`
+    are multiples of 128), returns a **zero-copy** view `[pool_size, K-1, 1, conv_dim]`
+    so `donate_argnums` aliases `conv_pool` directly in HBM without full-pool copies.
+    Otherwise falls back to padded `[pool_size, num_hg, K-1, 1, group_conv_dim]`.
+    """
     import jax.numpy as jnp
 
     pool_size = int(conv_pool.shape[0])
     pk = cfg.prev_kernel_size
+    if cfg.zero_copy_conv_pool:
+        return conv_pool.reshape(pool_size, pk, 1, cfg.conv_dim)
+
     kd = cfg.key_dim
     num_hg = cfg.num_head_groups
     kq_g = cfg.kq_per_group
@@ -123,18 +132,22 @@ def pack_conv_pool_for_groups(conv_pool, cfg: GDNConfig):
     return jnp.concatenate([cq_g, ck_g, cv_g], axis=-1)
 
 
-def unpack_conv_pool_from_groups(conv_pool_hg, cfg: GDNConfig, out_dtype):
-    """Unpack `[pool_size, num_hg, K-1, 1, group_conv_dim]` -> `[pool_size, K-1, conv_dim]`."""
+def unpack_conv_pool_from_groups(conv_pool_res, cfg: GDNConfig, out_dtype):
+    """Unpack Pallas `conv_pool` result back to `[pool_size, K-1, conv_dim]` (zero-copy when 128-aligned)."""
     import jax.numpy as jnp
 
-    pool_size = int(conv_pool_hg.shape[0])
+    pool_size = int(conv_pool_res.shape[0])
     pk = cfg.prev_kernel_size
+    if cfg.zero_copy_conv_pool:
+        out = conv_pool_res.reshape(pool_size, pk, cfg.conv_dim)
+        return out if out.dtype == out_dtype else out.astype(out_dtype)
+
     num_hg = cfg.num_head_groups
     kq_g = cfg.kq_per_group
     hg = int(cfg.head_group)
     gq = cfg.group_q_dim
 
-    flat = conv_pool_hg[:, :, :, 0, :]
+    flat = conv_pool_res[:, :, :, 0, :]
     cq = flat[:, :, :, :gq].reshape(pool_size, num_hg, pk, kq_g, cfg.d_k_pad)[..., : cfg.d_k]
     ck = flat[:, :, :, gq : 2 * gq].reshape(pool_size, num_hg, pk, kq_g, cfg.d_k_pad)[..., : cfg.d_k]
     cv = flat[:, :, :, 2 * gq :].reshape(pool_size, num_hg, pk, hg, cfg.d_v_pad)[..., : cfg.d_v]

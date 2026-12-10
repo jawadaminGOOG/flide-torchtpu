@@ -42,6 +42,86 @@ def dma_load_tile_inputs(
     c_out.wait()
 
 
+def _dma_conv_slot_load(conv_pool_hbm, conv_io_vmem, slot, hg, cfg: GDNConfig, dma_sem) -> None:
+    """DMA one head-group's `(K-1, 1, group_conv_dim)` conv state from HBM to VMEM."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if cfg.zero_copy_conv_pool:
+        pk = cfg.prev_kernel_size
+        gq = cfg.group_q_dim
+        gv = cfg.group_v_dim
+        kd = cfg.key_dim
+        q_off = hg * gq
+        k_off = kd + hg * gq
+        v_off = 2 * kd + hg * gv
+        cq = pltpu.make_async_copy(
+            conv_pool_hbm.at[slot, pl.ds(0, pk), pl.ds(0, 1), pl.ds(q_off, gq)],
+            conv_io_vmem.at[pl.ds(0, pk), pl.ds(0, 1), pl.ds(0, gq)],
+            dma_sem,
+        )
+        ck = pltpu.make_async_copy(
+            conv_pool_hbm.at[slot, pl.ds(0, pk), pl.ds(0, 1), pl.ds(k_off, gq)],
+            conv_io_vmem.at[pl.ds(0, pk), pl.ds(0, 1), pl.ds(gq, gq)],
+            dma_sem,
+        )
+        cv = pltpu.make_async_copy(
+            conv_pool_hbm.at[slot, pl.ds(0, pk), pl.ds(0, 1), pl.ds(v_off, gv)],
+            conv_io_vmem.at[pl.ds(0, pk), pl.ds(0, 1), pl.ds(2 * gq, gv)],
+            dma_sem,
+        )
+        cq.start()
+        ck.start()
+        cv.start()
+        cq.wait()
+        ck.wait()
+        cv.wait()
+    else:
+        c_c = pltpu.make_async_copy(conv_pool_hbm.at[slot, hg], conv_io_vmem, dma_sem)
+        c_c.start()
+        c_c.wait()
+
+
+def _dma_conv_slot_store(conv_io_vmem, conv_pool_hbm, slot, hg, cfg: GDNConfig, dma_sem) -> None:
+    """DMA one head-group's `(K-1, 1, group_conv_dim)` conv state from VMEM to HBM."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if cfg.zero_copy_conv_pool:
+        pk = cfg.prev_kernel_size
+        gq = cfg.group_q_dim
+        gv = cfg.group_v_dim
+        kd = cfg.key_dim
+        q_off = hg * gq
+        k_off = kd + hg * gq
+        v_off = 2 * kd + hg * gv
+        cq = pltpu.make_async_copy(
+            conv_io_vmem.at[pl.ds(0, pk), pl.ds(0, 1), pl.ds(0, gq)],
+            conv_pool_hbm.at[slot, pl.ds(0, pk), pl.ds(0, 1), pl.ds(q_off, gq)],
+            dma_sem,
+        )
+        ck = pltpu.make_async_copy(
+            conv_io_vmem.at[pl.ds(0, pk), pl.ds(0, 1), pl.ds(gq, gq)],
+            conv_pool_hbm.at[slot, pl.ds(0, pk), pl.ds(0, 1), pl.ds(k_off, gq)],
+            dma_sem,
+        )
+        cv = pltpu.make_async_copy(
+            conv_io_vmem.at[pl.ds(0, pk), pl.ds(0, 1), pl.ds(2 * gq, gv)],
+            conv_pool_hbm.at[slot, pl.ds(0, pk), pl.ds(0, 1), pl.ds(v_off, gv)],
+            dma_sem,
+        )
+        cq.start()
+        ck.start()
+        cv.start()
+        cq.wait()
+        ck.wait()
+        cv.wait()
+    else:
+        c_c = pltpu.make_async_copy(conv_io_vmem, conv_pool_hbm.at[slot, hg], dma_sem)
+        c_c.start()
+        c_c.wait()
+
+
 def load_tile_states(
     conv_pool_hbm,
     rec_pool_hbm,
@@ -53,6 +133,7 @@ def load_tile_states(
     hg,
     is_first,
     read_slot,
+    cfg: GDNConfig,
     dma_sem,
 ):
     """Select or DMA initial `(conv_state, rec_state)` in `fp32` for the current tile.
@@ -69,11 +150,9 @@ def load_tile_states(
     def _init_segment_state():
         @pl.when(read_slot > 0)
         def _dma_parent():
-            c_c = pltpu.make_async_copy(conv_pool_hbm.at[read_slot, hg], conv_io_vmem, dma_sem)
+            _dma_conv_slot_load(conv_pool_hbm, conv_io_vmem, read_slot, hg, cfg, dma_sem)
             c_r = pltpu.make_async_copy(rec_pool_hbm.at[read_slot, hg], rec_io_vmem, dma_sem)
-            c_c.start()
             c_r.start()
-            c_c.wait()
             c_r.wait()
             conv_carry_vmem[...] = conv_io_vmem[...].astype(jnp.float32)
             rec_carry_vmem[...] = rec_io_vmem[...].astype(jnp.float32)
@@ -97,15 +176,16 @@ def store_tile_output(
     chunk_size: int,
     dma_sem,
 ) -> None:
-    """Mask-merge valid `[0..r_size)` rows with existing `out_vmem` and DMA back to HBM."""
+    """Mask-merge valid `[0..r_size)` rows in `fp32` before downcasting (Mosaic-legal for `bf16`) and DMA to HBM."""
     import jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
+    # Keep `jnp.where` strictly in fp32 so Mosaic TPU never emits `arith.select` over `vector<...xbf16>`.
     tok_idx = lax.broadcasted_iota(jnp.int32, out_vmem.shape, 0)
-    merged = jnp.where(tok_idx < r_size, o_chunk_fp32.astype(out_vmem.dtype), out_vmem[...])
-    out_vmem[...] = merged
+    merged_f32 = jnp.where(tok_idx < r_size, o_chunk_fp32, out_vmem[...].astype(jnp.float32))
+    out_vmem[...] = merged_f32.astype(out_vmem.dtype)
     c_out = pltpu.make_async_copy(out_vmem, out_hbm.at[hg, pl.ds(r_base, chunk_size)], dma_sem)
     c_out.start()
     c_out.wait()
@@ -124,6 +204,7 @@ def store_tile_states(
     hg,
     write_slot,
     ckpt_slot,
+    cfg: GDNConfig,
     mark_dtype: str,
     dma_sem,
 ) -> None:
@@ -145,20 +226,16 @@ def store_tile_states(
 
         @pl.when(ckpt_slot > 0)
         def _write_ckpt():
-            c_c = pltpu.make_async_copy(conv_io_vmem, conv_pool_hbm.at[ckpt_slot, hg], dma_sem)
+            _dma_conv_slot_store(conv_io_vmem, conv_pool_hbm, ckpt_slot, hg, cfg, dma_sem)
             c_r = pltpu.make_async_copy(rec_io_vmem, rec_pool_hbm.at[ckpt_slot, hg], dma_sem)
-            c_c.start()
             c_r.start()
-            c_c.wait()
             c_r.wait()
 
         @pl.when(write_slot > 0)
         def _write_final():
-            c_c = pltpu.make_async_copy(conv_io_vmem, conv_pool_hbm.at[write_slot, hg], dma_sem)
+            _dma_conv_slot_store(conv_io_vmem, conv_pool_hbm, write_slot, hg, cfg, dma_sem)
             c_r = pltpu.make_async_copy(rec_io_vmem, rec_pool_hbm.at[write_slot, hg], dma_sem)
-            c_c.start()
             c_r.start()
-            c_c.wait()
             c_r.wait()
 
 

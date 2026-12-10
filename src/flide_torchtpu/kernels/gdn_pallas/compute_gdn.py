@@ -34,14 +34,14 @@ def l2_normalize(x, eps: float = 1e-6):
     return xf * lax.rsqrt(jnp.sum(xf * xf, axis=-1, keepdims=True) + eps)
 
 
-def fused_transpose_broadcast(x, src_dim: int, dst_dim: int):
-    """Mosaic-safe 1D transpose where `x.shape[dst_dim] == 1`."""
+def fused_transpose_broadcast(x, src_dim: int, dst_dim: int, dst_size: int | None = None):
+    """Mosaic-safe 1D transpose where `x.shape[dst_dim] == 1` (optional `dst_size` avoids padded temps)."""
     import jax.numpy as jnp
     from jax import lax
 
     assert x.shape[dst_dim] == 1
     mask_shape = list(x.shape)
-    mask_shape[dst_dim] = mask_shape[src_dim]
+    mask_shape[dst_dim] = mask_shape[src_dim] if dst_size is None else int(dst_size)
     src_mask = lax.broadcasted_iota(jnp.int32, tuple(mask_shape), src_dim)
     dst_mask = lax.broadcasted_iota(jnp.int32, tuple(mask_shape), dst_dim)
     return jnp.sum(jnp.where(src_mask == dst_mask, x, 0.0), axis=src_dim, keepdims=True, dtype=jnp.float32)
@@ -139,9 +139,9 @@ def chunked_gdn_tile(
         g_cum_rows.append(g_cum_rows[-1] + g_2d[row : row + 1, :])
     g_cum_2d = jnp.concatenate(g_cum_rows, axis=0)  # [C, hg_pad]
 
-    # Mosaic-safe transpose [1, C, hg_pad] -> [hg, C, 1].
-    g_cum_h = fused_transpose_broadcast(g_cum_2d[None, :, :], src_dim=2, dst_dim=0)[:hg]
-    beta_h = fused_transpose_broadcast(beta_2d[None, :, :], src_dim=2, dst_dim=0)[:hg]
+    # Mosaic-safe transpose [1, C, hg_pad] -> [hg, C, 1] directly without oversized [128, C, 128] temp.
+    g_cum_h = fused_transpose_broadcast(g_cum_2d[None, :, :], src_dim=2, dst_dim=0, dst_size=hg)
+    beta_h = fused_transpose_broadcast(beta_2d[None, :, :], src_dim=2, dst_dim=0, dst_size=hg)
 
     g_cum_t = fused_transpose_broadcast(g_cum_h, src_dim=1, dst_dim=2)  # [hg, 1, C]
     beta_t = fused_transpose_broadcast(beta_h, src_dim=1, dst_dim=2)    # [hg, 1, C]

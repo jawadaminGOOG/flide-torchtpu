@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from ..device import configure_dynamo_for_tpu, is_tpu_device, synchronize
-from ..radix_arena import is_prefix_tree_enabled
+from ..radix_arena import TPU_PAGE, is_prefix_tree_enabled
 
 log = logging.getLogger("flide_torchtpu.graphs")
 
@@ -94,7 +94,7 @@ class TpuRequestGraphs:
         self._tree_media_compiled_fn = None
 
         if is_tpu_device(self.device):
-            configure_dynamo_for_tpu(cache_limit=64)
+            configure_dynamo_for_tpu(cache_limit=128 if self.experimental_prefix_tree else 64)
             self._compiled_fn = torch.compile(self._forward_step, backend="tpu", dynamic=False)
             self._media_compiled_fn = torch.compile(self._forward_media_step, backend="tpu", dynamic=False)
             self._tree_compiled_fn = torch.compile(self._forward_tree_step, backend="tpu", dynamic=False)
@@ -464,8 +464,8 @@ class TpuRequestGraphs:
                     tail = np.arange(p_len + v_off, n + v_off, dtype=np.int32)
                     pos3_np[:, at + p_len : at + n] = tail[None, :]
             if v_dict is not None:
-                h_emb[at : at + n] = self.bb.encode_vision(
-                    ids_t[at : at + n], h_emb[at : at + n], [v_dict], host_ids=seq
+                h_emb[at : at + p_len] = self.bb.encode_vision(
+                    ids_t[at : at + p_len], h_emb[at : at + p_len], [v_dict], host_ids=seq[:p_len]
                 )
             at += n
 
@@ -501,7 +501,6 @@ class TpuRequestGraphs:
             t0 = time.perf_counter()
             s_max = max(self.p_max, self.b_max)
             r_max = self.r_max
-            p_bucket = 16
             target_rungs = (
                 list(rungs)
                 if rungs is not None
@@ -510,6 +509,7 @@ class TpuRequestGraphs:
             compiled = 0
             dev = self.device
             for T in target_rungs:
+                p_bucket = self.bb._select_tree_p_bucket(max(16, (int(T) + TPU_PAGE - 1) // TPU_PAGE))
                 try:
                     out = self._tree_compiled_fn(
                         torch.zeros(T, dtype=torch.int32, device=dev),
@@ -581,14 +581,25 @@ class TpuRequestGraphs:
         )
 
     def _split_flat_batches(self, reqs: list, max_tokens: int) -> list[list] | None:
-        """Greedily partition `reqs` into VMEM-safe sub-batches that each fit `flat_shape` and `max_tokens`."""
+        """Greedily partition `reqs` into VMEM-safe sub-batches that each fit `flat_shape` and `max_tokens`.
+
+        A single request whose token count exceeds `max_tokens` is still emitted as its own
+        singleton sub-batch `[req]` as long as `self.flat_shape([req]) is not None`.
+        """
         batches: list[list] = []
         cur: list = []
         cur_tok = 0
         for req in reqs:
-            tok_r = self.flat_cost(req)[0]
-            if tok_r > max_tokens or self.flat_shape([req]) is None:
+            if self.flat_shape([req]) is None:
                 return None
+            tok_r = self.flat_cost(req)[0]
+            if tok_r > max_tokens:
+                if cur:
+                    batches.append(cur)
+                    cur = []
+                    cur_tok = 0
+                batches.append([req])
+                continue
             if cur and (cur_tok + tok_r > max_tokens or self.flat_shape(cur + [req]) is None):
                 batches.append(cur)
                 cur = [req]

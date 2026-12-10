@@ -319,7 +319,7 @@ class Qwen35Tpu(_FlideBackbone):
             self.vision_tower = TpuVisionTower.from_hf_visual(self.vlm.visual)
         else:
             self.vision_tower = None
-        self.vision_embedding_cache: VisionEmbeddingCache = (
+        self._vision_embedding_cache: VisionEmbeddingCache = (
             self.vision_tower.embedding_cache if self.vision_tower is not None else VisionEmbeddingCache()
         )
         flide_batch_inv = False
@@ -504,6 +504,21 @@ class Qwen35Tpu(_FlideBackbone):
             types_arr = np.where(ids_arr == img_tok, 1, np.where(ids_arr == vid_tok, 2, 0))
         return mrope_positions(types_arr, vision.get("image_grid_thw"), vision.get("video_grid_thw"), merge)
 
+    def vision_embedding_cache(self) -> VisionEmbeddingCache:
+        """Return the backbone's bounded `VisionEmbeddingCache` (matches `Flide`'s callable contract)."""
+        return self._vision_embedding_cache
+
+    @staticmethod
+    def _expand_grid_for_spans(grid: torch.Tensor, n_spans: int, *, is_video: bool) -> torch.Tensor:
+        """Expand `(T, H, W)` video grid rows into `T` single-frame `(1, H, W)` rows when spans are per-frame."""
+        if not is_video or grid.shape[0] == 0:
+            return grid
+        total_frames = sum(int(row[0]) for row in grid.tolist())
+        if n_spans == total_frames and n_spans != int(grid.shape[0]):
+            rows = [[1, int(h), int(w)] for t, h, w in grid.tolist() for _ in range(int(t))]
+            return torch.tensor(rows, dtype=torch.long, device=grid.device)
+        return grid
+
     @torch.inference_mode()
     def encode_vision(
         self,
@@ -517,23 +532,40 @@ class Qwen35Tpu(_FlideBackbone):
         if self.vision_tower is None:
             raise ValueError("this Qwen35Tpu backbone was loaded without a vision tower")
         out_h = h
+        kind_digest_offsets = [0 for _ in visions]
         for pix, grid_key, token_id in self._vision_kinds():
-            items = [v for v in visions if self._carries_vision(v, pix)]
-            if not items:
-                continue
+            is_video = pix == "pixel_values_videos"
             feat_parts: list[torch.Tensor] = []
-            for v in items:
+            for vi, v in enumerate(visions):
+                if not self._carries_vision(v, pix):
+                    continue
                 pv = resolve_pixels_tensor(v, pix, self.vision_tower.device)
                 gr = torch.as_tensor(v[grid_key], dtype=torch.long)
-                digests = v.get("media_digests")
+                digests_all = v.get("media_digests")
+                d_off = kind_digest_offsets[vi]
+                if is_video and digests_all is not None:
+                    total_frames = sum(int(row[0]) for row in gr.tolist())
+                    if len(digests_all) - d_off >= total_frames and total_frames != int(gr.shape[0]):
+                        gr = self._expand_grid_for_spans(gr, total_frames, is_video=True)
+                n_items = int(gr.shape[0])
+                digests = digests_all[d_off : d_off + n_items] if digests_all is not None else None
+                kind_digest_offsets[vi] = d_off + n_items
                 emb = self.vision_tower.encode_images_cached(pv, gr, media_digests=digests)
                 feat_parts.append(emb.to(device=out_h.device, dtype=out_h.dtype))
+            if not feat_parts:
+                continue
             feats = torch.cat(feat_parts, dim=0)
-            mask = ids == token_id
-            n_ph = list(host_ids).count(token_id) if host_ids is not None else int(mask.sum().item())
-            if n_ph != feats.shape[0]:
-                raise ValueError(f"{n_ph} placeholder tokens for {feats.shape[0]} vision features")
-            out_h = out_h.masked_scatter(mask[:, None], feats)
+            if host_ids is not None:
+                ph_pos = [idx for idx, tok in enumerate(host_ids) if tok == token_id]
+                if len(ph_pos) != feats.shape[0]:
+                    raise ValueError(f"{len(ph_pos)} placeholder tokens for {feats.shape[0]} vision features")
+                ph_idx = torch.tensor(ph_pos, dtype=torch.long, device=out_h.device)
+            else:
+                ph_idx = torch.nonzero(ids == token_id, as_tuple=False).squeeze(-1).long()
+                if int(ph_idx.shape[0]) != feats.shape[0]:
+                    raise ValueError(f"{int(ph_idx.shape[0])} placeholder tokens for {feats.shape[0]} vision features")
+            out_h = out_h.clone()
+            out_h.index_copy_(0, ph_idx, feats)
         return out_h
 
     def max_safe_flat_tokens(self) -> int | None:
@@ -769,44 +801,79 @@ class Qwen35Tpu(_FlideBackbone):
             spans.append((start, len(tokens)))
         return spans
 
+    def _iter_vision_span_items(
+        self,
+        prefix: Sequence[int],
+        vision_dict: dict[str, Any],
+    ):
+        """Yield `(pix, lo, hi, p_off, pc, grid_row_1x3, digest_or_None)` across image & video kinds."""
+        digests_all = vision_dict.get("media_digests")
+        digest_offset = 0
+        for pix, grid_key, tok_id in self._vision_kinds():
+            if not self._carries_vision(vision_dict, pix):
+                continue
+            is_video = pix == "pixel_values_videos"
+            spans = self._find_contiguous_spans(prefix, tok_id)
+            raw_grid = torch.as_tensor(vision_dict[grid_key], dtype=torch.long)
+            grid = self._expand_grid_for_spans(raw_grid, len(spans), is_video=is_video)
+            p_off = 0
+            for idx, (lo, hi) in enumerate(spans):
+                if idx >= int(grid.shape[0]):
+                    break
+                t_i, h_i, w_i = (int(v) for v in grid[idx].tolist())
+                pc = t_i * h_i * w_i
+                d_idx = digest_offset + idx
+                d_i = digests_all[d_idx] if (digests_all is not None and d_idx < len(digests_all)) else None
+                yield pix, lo, hi, p_off, pc, grid[idx : idx + 1], d_i
+                p_off += pc
+            digest_offset += int(grid.shape[0])
+
+    def _has_cached_vision_for_pos(
+        self,
+        prefix: Sequence[int],
+        vision_dict: dict[str, Any],
+        cut_pos: int,
+    ) -> bool:
+        """True iff the vision item straddling `cut_pos` is currently resident in `VisionEmbeddingCache`."""
+        if self.vision_tower is None:
+            return False
+        px_cache: dict[str, torch.Tensor] = {}
+        for pix, lo, hi, p_off, pc, grid_row, d_i in self._iter_vision_span_items(prefix, vision_dict):
+            if lo < cut_pos < hi:
+                if d_i is not None:
+                    d_bytes = bytes(d_i)
+                else:
+                    if pix not in px_cache:
+                        px_cache[pix] = resolve_pixels_tensor(vision_dict, pix, torch.device("cpu"))
+                    d_bytes = _make_media_digest(px_cache[pix][p_off : p_off + pc], grid_row)
+                g_tup = tuple(int(v) for v in grid_row[0].tolist())
+                return self.vision_tower.has_cached_embedding(d_bytes, g_tup)
+        return True
+
     def _derive_auto_media_keys_128(
         self,
         prefix: Sequence[int],
         vision_dict: dict[str, Any],
     ) -> tuple[bytes | None, ...]:
-        """Derive per-128-token block salts from vision spans + image digests when caller omitted `media_keys`."""
+        """Derive per-128-token block salts from vision spans + image/video digests when caller omitted `media_keys`."""
         import hashlib
 
         n_pages = len(prefix) // TPU_PAGE
         if n_pages == 0:
             return ()
         per_page: list[list[bytes]] = [[] for _ in range(n_pages)]
-        for pix, grid_key, tok_id in self._vision_kinds():
-            if not self._carries_vision(vision_dict, pix):
-                continue
-            spans = self._find_contiguous_spans(prefix, tok_id)
-            if not spans:
-                continue
-            grid = torch.as_tensor(vision_dict[grid_key], dtype=torch.long)
-            digests = vision_dict.get("media_digests")
-            px_all = None
-            p_off = 0
-            for idx, (lo, hi) in enumerate(spans):
-                if idx >= grid.shape[0]:
-                    break
-                t_i, h_i, w_i = (int(v) for v in grid[idx].tolist())
-                pc = t_i * h_i * w_i
-                if digests is not None and idx < len(digests) and digests[idx] is not None:
-                    d_bytes = bytes(digests[idx])
-                else:
-                    if px_all is None:
-                        px_all = resolve_pixels_tensor(vision_dict, pix, torch.device("cpu"))
-                    d_bytes = _make_media_digest(px_all[p_off : p_off + pc], grid[idx : idx + 1])
-                p_off += pc
-                b0 = lo // TPU_PAGE
-                b1 = min((hi - 1) // TPU_PAGE + 1, n_pages)
-                for b in range(b0, b1):
-                    per_page[b].append(d_bytes)
+        px_cache: dict[str, torch.Tensor] = {}
+        for pix, lo, hi, p_off, pc, grid_row, d_i in self._iter_vision_span_items(prefix, vision_dict):
+            if d_i is not None:
+                d_bytes = bytes(d_i)
+            else:
+                if pix not in px_cache:
+                    px_cache[pix] = resolve_pixels_tensor(vision_dict, pix, torch.device("cpu"))
+                d_bytes = _make_media_digest(px_cache[pix][p_off : p_off + pc], grid_row)
+            b0 = lo // TPU_PAGE
+            b1 = min((hi - 1) // TPU_PAGE + 1, n_pages)
+            for b in range(b0, b1):
+                per_page[b].append(d_bytes)
 
         out: list[bytes | None] = []
         for items in per_page:
@@ -834,37 +901,22 @@ class Qwen35Tpu(_FlideBackbone):
         if self.vision_tower is None or seg_len <= 0:
             return
         seg_pos_end = seg_pos_start + seg_len
-        for pix, grid_key, tok_id in self._vision_kinds():
-            if not self._carries_vision(vision_dict, pix):
-                continue
-            spans = self._find_contiguous_spans(prefix, tok_id)
-            if not spans:
-                continue
-            grid = torch.as_tensor(vision_dict[grid_key], dtype=torch.long)
-            digests = vision_dict.get("media_digests")
-            px_all = None
-            p_off = 0
-            for idx, (lo, hi) in enumerate(spans):
-                if idx >= grid.shape[0]:
-                    break
-                t_i, h_i, w_i = (int(v) for v in grid[idx].tolist())
-                pc = t_i * h_i * w_i
-                ov_lo = max(seg_pos_start, lo)
-                ov_hi = min(seg_pos_end, hi)
-                if ov_lo < ov_hi:
-                    if px_all is None:
-                        px_all = resolve_pixels_tensor(vision_dict, pix, self.vision_tower.device)
-                    d_i = digests[idx] if (digests is not None and idx < len(digests)) else None
-                    emb_slice = self.vision_tower.encode_images_cached(
-                        px_all[p_off : p_off + pc],
-                        grid[idx : idx + 1],
-                        media_digests=[d_i],
-                        row_slices=[(ov_lo - lo, ov_hi - lo)],
-                    )
-                    dst_s = tok_start + (ov_lo - seg_pos_start)
-                    dst_e = tok_start + (ov_hi - seg_pos_start)
-                    h_emb[dst_s:dst_e].copy_(emb_slice.to(device=h_emb.device, dtype=h_emb.dtype))
-                p_off += pc
+        px_cache: dict[str, torch.Tensor] = {}
+        for pix, lo, hi, p_off, pc, grid_row, d_i in self._iter_vision_span_items(prefix, vision_dict):
+            ov_lo = max(seg_pos_start, lo)
+            ov_hi = min(seg_pos_end, hi)
+            if ov_lo < ov_hi:
+                if pix not in px_cache:
+                    px_cache[pix] = resolve_pixels_tensor(vision_dict, pix, self.vision_tower.device)
+                emb_slice = self.vision_tower.encode_images_cached(
+                    px_cache[pix][p_off : p_off + pc],
+                    grid_row,
+                    media_digests=[d_i],
+                    row_slices=[(ov_lo - lo, ov_hi - lo)],
+                )
+                dst_s = tok_start + (ov_lo - seg_pos_start)
+                dst_e = tok_start + (ov_hi - seg_pos_start)
+                h_emb[dst_s:dst_e].copy_(emb_slice.to(device=h_emb.device, dtype=h_emb.dtype))
 
     @torch.inference_mode()
     def forward_tree(
@@ -947,6 +999,10 @@ class Qwen35Tpu(_FlideBackbone):
             if v_dict is not None and self.vision_tower is None:
                 return None
 
+            # Compute prefix M-RoPE positions BEFORE any single-branch merge so `mm_token_type_ids` matches `len(pre)`
+            if v_dict is not None and v_pos3 is None:
+                v_pos3, v_off = self.vision_positions(pre, v_dict)
+
             if len(sufs) == 0:
                 if len(pre) == 0:
                     return None
@@ -984,8 +1040,6 @@ class Qwen35Tpu(_FlideBackbone):
                 norm_items.append((pre, sufs, b_spots, None))
 
             eff_pre = norm_items[-1][0]
-            if v_dict is not None and v_pos3 is None:
-                v_pos3, v_off = self.vision_positions(eff_pre, v_dict)
             pos3_t = (
                 torch.as_tensor(v_pos3, dtype=torch.long).reshape(3, len(eff_pre))
                 if v_pos3 is not None
@@ -1047,12 +1101,13 @@ class Qwen35Tpu(_FlideBackbone):
                 else:
                     r_pos, r_pages, r_mark = m.matched_tokens, m.matched_pages, DUMP_MARK_IDX
 
-                # Resolve mid-image resume cuts safely (slice tail from VisionEmbeddingCache or roll back)
+                # Resolve mid-image resume cuts safely: check ACTUAL residency in VisionEmbeddingCache!
                 if req_vision_list[j] is not None and r_pos > 0 and req_img_spans_list[j]:
+                    vit_resident = self._has_cached_vision_for_pos(pre, req_vision_list[j], r_pos)
                     cut_pos, _ = safe_multimodal_resume_cut(
                         r_pos,
                         req_img_spans_list[j],
-                        has_vit_cache=(self.vision_tower is not None),
+                        has_vit_cache=vit_resident,
                         page_size=TPU_PAGE,
                     )
                     if cut_pos < r_pos:

@@ -365,13 +365,19 @@ def test_gdn_pallas_48head_vmem_tiling_and_tpu_mosaic_mlir_lowering():
     from jax import export
     from jax._src.pallas.mosaic import lowering as mosaic_lowering
 
-    # 1. Head-group VMEM sizing across 4B/9B (32 heads) and 27B (48 heads)
+    # 1. Head-group VMEM sizing across 4B/9B (32 heads), 27B TP=1 (48 heads), and 27B TP=2 (24 heads)
     hg_27b = select_head_group_size(16, 48, 128, 128, mark_dtype="fp32")
     assert hg_27b <= 16 and 48 % hg_27b == 0 and hg_27b % 3 == 0
     vmem_27b = vmem_bytes_for_head_group(
         num_kq_heads=16, num_v_heads=48, d_k=128, d_v=128, head_group=hg_27b, mark_dtype="fp32"
     )
     assert vmem_27b < DEFAULT_VMEM_BUDGET_BYTES, f"27B VMEM {vmem_27b} exceeded 16 MiB"
+
+    # SF1: TP=2 kev-27b (n_kq=8, n_v=24) must cap head_group <= 16 (picking 12, not 24)
+    cfg_27b_tp2 = GDNConfig(8, 24, 128, 128, mark_dtype="bf16")
+    assert cfg_27b_tp2.head_group == 12
+    assert cfg_27b_tp2.zero_copy_conv_pool is True
+    assert cfg_27b_tp2.compiler_vmem_limit_bytes >= 32 * 1024 * 1024
 
     # Full un-tiled 48 heads WOULD exceed 16 MiB — proving partitioning is necessary
     vmem_untiled_48 = vmem_bytes_for_head_group(
@@ -382,7 +388,9 @@ def test_gdn_pallas_48head_vmem_tiling_and_tpu_mosaic_mlir_lowering():
     cfg_4b = GDNConfig(16, 32, 128, 128, mark_dtype="bf16")
     assert cfg_4b.head_group <= 16 and cfg_4b.estimated_vmem_bytes < DEFAULT_VMEM_BUDGET_BYTES
 
-    # 2. TPU Mosaic MLIR export under jax_default_matmul_precision="highest" (must succeed with 0 xi1 concat)
+    # 2. TPU Mosaic MLIR export under jax_default_matmul_precision="highest":
+    #    Assert ZERO `arith.select` over `bf16` vectors (B1), ZERO `xi1` `tpu.concatenate`,
+    #    and ZERO oversized 128x64x128 temp (SF1).
     captured_mlir: list[str] = []
     orig_lower = mosaic_lowering.lower_jaxpr_to_pipelined_module
 
@@ -430,8 +438,77 @@ def test_gdn_pallas_48head_vmem_tiling_and_tpu_mosaic_mlir_lowering():
 
     assert len(captured_mlir) == 1
     for line in captured_mlir[0].splitlines():
+        if "arith.select" in line:
+            assert "bf16" not in line, f"Forbidden Mosaic bf16 arith.select found: {line}"
         if "tpu.concatenate" in line:
             assert "xi1" not in line, f"Forbidden Mosaic i1 concatenate found: {line}"
+        assert "128x64x128" not in line, f"Oversized [128, 64, 128] temp found: {line}"
+
+    # 3. SF5: Zero-copy 128-aligned conv_pool direct HBM slicing parity (2 head groups, d_k=d_v=128)
+    rng = np.random.default_rng(19)
+    nkq_z, nv_z, dk_z, dv_z, K_z = 2, 4, 128, 128, 4
+    cd_z = 2 * nkq_z * dk_z + nv_z * dv_z
+    T_z = 140
+    qkv_z = jnp.asarray(rng.standard_normal((T_z, cd_z)).astype(np.float32) * 0.1)
+    b_z = jnp.asarray(rng.standard_normal((T_z, nv_z)).astype(np.float32) * 0.3)
+    a_z = jnp.asarray(rng.standard_normal((T_z, nv_z)).astype(np.float32) * 0.3)
+    cw_z = jnp.asarray(rng.standard_normal((cd_z, 1, K_z)).astype(np.float32) * 0.1)
+    al_z = jnp.asarray(rng.standard_normal((nv_z,)).astype(np.float32) * 0.2 - 1.0)
+    db_z = jnp.asarray(rng.standard_normal((nv_z,)).astype(np.float32) * 0.1)
+    cp_z = jnp.zeros((4, K_z - 1, cd_z), dtype=jnp.float32)
+    rp_z = jnp.zeros((4, nv_z, dk_z, dv_z), dtype=jnp.float32)
+    cu_z = jnp.array([0, 70, 140], dtype=jnp.int32)
+    sl_z = jnp.array([70, 70], dtype=jnp.int32)
+    ns_z = jnp.array([2], dtype=jnp.int32)
+    ri_z = jnp.array([0, 0], dtype=jnp.int32)
+    wi_z = jnp.array([1, 2], dtype=jnp.int32)
+    sk_z = jnp.array([False, False])
+    o_pz, cp_pz, rp_pz = fused_tree_conv1d_gdn_pallas(
+        qkv_z, b_z, a_z, cw_z, al_z, db_z, cp_z, rp_z, cu_z, sl_z, ns_z, ri_z, wi_z, sk_z,
+        n_kq=nkq_z, n_v=nv_z, d_k=dk_z, d_v=dv_z, kernel_size=K_z, head_group=2, interpret=True,
+    )
+    o_wz, cp_wz, rp_wz = jax_gdn_tree_level_step_while(
+        qkv_z, b_z, a_z, cw_z, al_z, db_z, cp_z, rp_z, cu_z, sl_z, ns_z, ri_z, wi_z, sk_z,
+        n_kq=nkq_z, n_v=nv_z, d_k=dk_z, d_v=dv_z, kernel_size=K_z,
+    )
+    assert float(jnp.max(jnp.abs(o_pz - o_wz))) < 1e-5
+    assert float(jnp.max(jnp.abs(cp_pz - cp_wz))) < 1e-5
+    assert float(jnp.max(jnp.abs(rp_pz - rp_wz))) < 1e-5
+
+    # 4. SF2: OOB r_base / read_slot / write_slot / snapshot_slot metadata sanitization
+    from flide_torchtpu.kernels.gdn_pallas.metadata import build_tree_gdn_metadata
+
+    meta_oob = build_tree_gdn_metadata(
+        seg_cu=jnp.array([0, 500, -10, 500], dtype=jnp.int32),
+        seg_lens=jnp.array([128, 64, 32], dtype=jnp.int32),
+        n_segs=jnp.array([3], dtype=jnp.int32),
+        read_state_indices=jnp.array([99, 1, 2], dtype=jnp.int32),
+        write_state_indices=jnp.array([4, 5, 6], dtype=jnp.int32),
+        skip_writeback=jnp.array([False, False, False]),
+        num_tokens=140,
+        pool_size=4,
+        chunk_size=64,
+        snapshot_every=128,
+        snapshot_slots=jnp.array([[10], [20], [30]], dtype=jnp.int32),
+    )
+    assert int(jnp.max(meta_oob.read_state_idx)) < 4
+    assert int(jnp.max(meta_oob.write_state_idx)) < 4
+    assert int(jnp.max(meta_oob.ckpt_slots)) < 4
+    assert int(jnp.min(meta_oob.r_base)) >= 0
+    assert int(jnp.max(meta_oob.r_base + meta_oob.r_size)) <= 140
+    # Running interpret with OOB indices must not crash or corrupt pool slots!
+    o_oob, cp_oob, rp_oob = fused_tree_conv1d_gdn_pallas(
+        qkv_z, b_z, a_z, cw_z, al_z, db_z, cp_z, rp_z,
+        jnp.array([0, 500, 500], dtype=jnp.int32),
+        jnp.array([64, 64], dtype=jnp.int32),
+        jnp.array([2], dtype=jnp.int32),
+        jnp.array([99, 88], dtype=jnp.int32),
+        jnp.array([4, 7], dtype=jnp.int32),
+        jnp.array([False, False]),
+        n_kq=nkq_z, n_v=nv_z, d_k=dk_z, d_v=dv_z, kernel_size=K_z, head_group=2, interpret=True,
+    )
+    assert bool(jnp.all(jnp.isfinite(o_oob)))
+    assert jnp.array_equal(cp_oob, cp_z) and jnp.array_equal(rp_oob, rp_z)
 
 
 def test_registry_zero_vllm_torchtpu_dependency_and_backend_routing(monkeypatch):
@@ -561,27 +638,32 @@ def test_dense_ladders_p_bucket_dump_zero_contamination_warmup_and_batch_split(m
     assert bb_tree._last_tree_bucket[0] == 256
     assert bb_tree._last_tree_active_levels == 3  # L1, L2, L3 compacted (L0 empty skipped!)
 
-    # Verify capture_tree pre-warms ALL configured rungs up to max_tokens (not just rungs[:1]!)
+    # Verify capture_tree pre-warms ALL configured rungs up to max_tokens with per-rung P_bucket (B2)!
     from flide_torchtpu.backbones import qwen35_graphs as qg_mod
 
-    warmed_Ts: list[int] = []
+    warmed_shapes: list[tuple[int, int]] = []
+    dynamo_limits: list[int] = []
     monkeypatch.setattr(qg_mod, "is_tpu_device", lambda _d: True)
     monkeypatch.setattr(qg_mod, "synchronize", lambda _d: None)
+    monkeypatch.setattr(qg_mod, "configure_dynamo_for_tpu", lambda cache_limit=64: dynamo_limits.append(cache_limit))
+    monkeypatch.setattr(torch, "compile", lambda fn, **_kw: fn)
+    g_tree_dyn = TpuRequestGraphs(bb_tree, flat_ladder=(256, 4096, 8192, 20480))
+    assert dynamo_limits[-1] == 128
     monkeypatch.setattr(
-        g_tree,
+        g_tree_dyn,
         "_tree_compiled_fn",
-        lambda ids, *rest: (warmed_Ts.append(int(ids.shape[0])), torch.zeros((4, 64)))[1],
+        lambda ids, pos, ranges, pt, *rest: (warmed_shapes.append((int(ids.shape[0]), int(pt.shape[0]))), torch.zeros((4, 64)))[1],
     )
-    g_tree.capture_tree(max_tokens=512)
-    assert warmed_Ts == [256, 512]
-    assert ("tree", 256) in g_tree.graphs and ("tree", 512) in g_tree.graphs
-    # Explicit rungs override
-    warmed_Ts.clear()
-    g_tree.capture_tree(rungs=[768])
-    assert warmed_Ts == [768]
+    g_tree_dyn.capture_tree(max_tokens=8192)
+    assert warmed_shapes == [(256, 16), (4096, 32), (8192, 64)]
+    assert ("tree", 256) in g_tree_dyn.graphs and ("tree", 4096) in g_tree_dyn.graphs and ("tree", 8192) in g_tree_dyn.graphs
+    # Explicit rungs override including 20480 -> p_bucket=192
+    warmed_shapes.clear()
+    g_tree_dyn.capture_tree(rungs=[20480])
+    assert warmed_shapes == [(20480, 192)]
     monkeypatch.undo()
 
-    # Verify VMEM-safe chunked batch splitting in run_flat when multi-request batch exceeds max_safe_flat_tokens
+    # Verify VMEM-safe chunked batch splitting in run_flat, including SF4 singleton large req (> max_tokens but <= flat_max)
     reqs_multi = [
         (rng.integers(1, 200, size=80).tolist(), [rng.integers(1, 200, size=20).tolist()]),
         (rng.integers(1, 200, size=90).tolist(), [rng.integers(1, 200, size=20).tolist()]),
@@ -593,6 +675,17 @@ def test_dense_ladders_p_bucket_dump_zero_contamination_warmup_and_batch_split(m
     assert y_full is not None and y_split is not None
     assert y_split.shape == y_full.shape
     assert (y_split - y_full).abs().max().item() < 1e-4
+
+    # SF4: Single request with 180 tokens > max_safe_flat_tokens=150 (but <= flat_max=256) alongside 50-token request
+    req_big = (rng.integers(1, 200, size=160).tolist(), [rng.integers(1, 200, size=20).tolist()])
+    req_sml = (rng.integers(1, 200, size=40).tolist(), [rng.integers(1, 200, size=10).tolist()])
+    monkeypatch.setattr(bb_ref, "max_safe_flat_tokens", lambda: 150)
+    batches = g_small_cap._split_flat_batches([req_big, req_sml], max_tokens=150)
+    assert batches is not None and len(batches) == 2 and len(batches[0]) == 1 and len(batches[1]) == 1
+    y_sf4_ref = torch.cat([g_ref.run_flat([req_big]), g_ref.run_flat([req_sml])], dim=0)
+    y_sf4 = g_small_cap.run_flat([req_big, req_sml])
+    assert y_sf4 is not None and (y_sf4 - y_sf4_ref).abs().max().item() < 1e-4
+    monkeypatch.undo()
 
 
 # ---------------------------------------------------------------------------
@@ -779,3 +872,74 @@ def test_multimodal_tree_mrope_mid_image_resume_and_w6_media_key_collision_rejec
     assert (y_blue_tree - y_blue_ref).abs().max().item() < 1e-4
     # Confirm RED and BLUE hidden states are genuinely distinct (not silently collided!)
     assert (y_blue_tree - y_red_tree).abs().max().item() > 1e-2
+
+    # 5. SF3: Mid-image rollback when VisionEmbeddingCache is cleared/evicted!
+    #    Warm 128-token prefix ending mid-image (token 128 inside [120, 136)), then clear embedding_cache:
+    #    forward_tree must detect cache miss, roll back to pre-image boundary 0, re-run ViT, and match ref!
+    bb_tree.radix_arena.reset()
+    assert bb_tree.vision_embedding_cache() is tower_tree.embedding_cache  # N1 callable contract
+    _ = g_tree.run_media(prefix[:128], [q1], vis_red, pos3[:, :128], offset, media_keys=mk64_red_p0)
+    tower_tree.embedding_cache.clear()
+    vit_calls_before_evict = vit_calls
+    y_evict_tree = g_tree.run_media(prefix_alt, [q2], vis_red, pos3_alt, offset_alt, media_keys=mk64_red)
+    assert y_evict_tree is not None
+    assert vit_calls > vit_calls_before_evict, "Cleared VisionEmbeddingCache must trigger mid-image rollback & ViT re-run"
+    assert (y_evict_tree - y_mid_ref).abs().max().item() < 1e-4
+
+    # 6. B4: Multi-frame video (t=2 -> 2 per-frame <|video_pad|> runs) + combined image/video media_digests,
+    #    plus single-branch `spots` inside `pre` with explicit `mm_token_type_ids`!
+    VID_PAD = IMG_PAD + 1
+    bb_tree.radix_arena.reset()
+    # Prefix: 10 text + 4 image tokens (1x4x4) + 10 text + 4 video frame0 + 6 text + 4 video frame1 + 10 text = 48 tokens
+    p_mm = (
+        rng.integers(1, 400, size=10).tolist()
+        + [IMG_PAD] * 4
+        + rng.integers(1, 400, size=10).tolist()
+        + [VID_PAD] * 4
+        + rng.integers(1, 400, size=6).tolist()
+        + [VID_PAD] * 4
+        + rng.integers(1, 400, size=10).tolist()
+    )
+    mm_types = np.where(np.asarray(p_mm) == IMG_PAD, 1, np.where(np.asarray(p_mm) == VID_PAD, 2, 0))
+    px_img_s = torch.randn(16, 3 * 2 * 4 * 4)
+    px_vid_2f = torch.randn(32, 3 * 2 * 4 * 4)  # 2 frames x 16 patches
+    vis_iv = {
+        "pixel_values": px_img_s,
+        "image_grid_thw": torch.tensor([[1, 4, 4]], dtype=torch.long),
+        "pixel_values_videos": px_vid_2f,
+        "video_grid_thw": torch.tensor([[2, 4, 4]], dtype=torch.long),
+        "mm_token_type_ids": mm_types,
+        "media_digests": [b"img_d0", b"vid_f0", b"vid_f1"],
+    }
+    # Single-branch request with spot INSIDE prefix (spot=15 < len(p_mm)=48) and suffix containing IMG_PAD (N2)!
+    s_with_imgpad = [IMG_PAD, 42, 43, 44]
+    req_b4 = [(p_mm, [s_with_imgpad], vis_iv, False, (15, 49))]
+    y_b4_ref = g_ref.run_flat(req_b4)
+    y_b4_tree = g_tree.run_flat(req_b4)
+    assert y_b4_ref is not None and y_b4_tree is not None
+    assert (y_b4_tree - y_b4_ref).abs().max().item() < 1e-4
+
+    # 7. B3: TP mirror regression test for `run_media` in `MIRRORED_GRAPH_CALLS`
+    import threading
+    from flide_torchtpu.device import MIRRORED_GRAPH_CALLS, TpuTPBackbone
+
+    assert "run_media" in MIRRORED_GRAPH_CALLS
+    sent_rpcs: list[tuple] = []
+
+    class _FakeLink:
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def send(self, target, name, args, kwargs):
+            sent_rpcs.append((target, name, args, kwargs))
+
+        def close(self):
+            pass
+
+    tp_bb = TpuTPBackbone(bb_ref, _FakeLink())
+    tp_g = tp_bb.request_graphs()
+    assert tp_g is not None
+    y_tp = tp_g.run_media(prefix, [q1], vis_red, pos3, offset)
+    assert y_tp is not None
+    assert any(t == "graphs" and n == "run_media" for t, n, _, _ in sent_rpcs)
+
