@@ -84,12 +84,15 @@ class TpuRequestGraphs:
         self.graphs: dict[tuple[str, int], Any] = {}
         self.failed: set[tuple[str, int]] = set()
         self._compiled_fn = None
+        self._tree_compiled_fn = None
 
         if is_tpu_device(self.device):
             configure_dynamo_for_tpu(cache_limit=64)
             self._compiled_fn = torch.compile(self._forward_step, backend="tpu", dynamic=False)
+            self._tree_compiled_fn = torch.compile(self._forward_tree_step, backend="tpu", dynamic=False)
         else:
             self._compiled_fn = self._forward_step
+            self._tree_compiled_fn = self._forward_tree_step
 
     @property
     def radix_arena(self):
@@ -119,7 +122,27 @@ class TpuRequestGraphs:
             reads,
         )
 
-    # ---- Flide RequestGraphs flat contract ------------------------------------
+    def _forward_tree_step(
+        self,
+        ids: torch.Tensor,
+        pos: torch.Tensor,
+        ranges: torch.Tensor,
+        page_table: torch.Tensor,
+        kv_write_idx: torch.Tensor,
+        lvl_seg_cu: torch.Tensor,
+        lvl_seg_lens: torch.Tensor,
+        lvl_n_segs: torch.Tensor,
+        lvl_read_idx: torch.Tensor,
+        lvl_write_idx: torch.Tensor,
+        lvl_skip_wb: torch.Tensor,
+        reads: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.bb.forward_tree_tensors(
+            ids, pos, ranges, page_table, kv_write_idx,
+            lvl_seg_cu, lvl_seg_lens, lvl_n_segs,
+            lvl_read_idx, lvl_write_idx, lvl_skip_wb,
+            reads,
+        )
 
     @staticmethod
     def whole(req) -> bool:
@@ -302,13 +325,45 @@ class TpuRequestGraphs:
     def capture_all(self, log_fn=None, max_tokens: int | None = None) -> None:
         self.capture_flat(log_fn=log_fn, max_tokens=max_tokens)
 
-    def capture_tree(self, log_fn=None) -> None:
-        """Initialize the opt-in `TPURadixKVArena` when `--experimental-prefix-tree` is enabled."""
+    def capture_tree(self, log_fn=None, max_tokens: int | None = None) -> None:
+        """Initialize `TPURadixKVArena` and warm up the static-bucket compiled prefix-tree step on TPU."""
         if not self.experimental_prefix_tree:
             return
         if getattr(self.bb, "radix_arena", None) is None and hasattr(self.bb, "init_radix_arena"):
             self.bb.init_radix_arena()
-        msg = "initialized TPU experimental prefix-tree radix arena"
+        if is_tpu_device(self.device) and self.radix_arena is not None and self.radix_arena.k_pools:
+            t0 = time.perf_counter()
+            s_max = max(self.p_max, self.b_max)
+            r_max = self.r_max
+            p_bucket = 16
+            rungs = [T for T in self.flat_ladder if max_tokens is None or T <= max_tokens]
+            compiled = 0
+            dev = self.device
+            for T in rungs[:1]:
+                try:
+                    out = self._tree_compiled_fn(
+                        torch.zeros(T, dtype=torch.int32, device=dev),
+                        torch.zeros(T, dtype=torch.int32, device=dev),
+                        torch.zeros((6, T), dtype=torch.int32, device=dev),
+                        torch.zeros(p_bucket, dtype=torch.int32, device=dev),
+                        torch.zeros(T, dtype=torch.int32, device=dev),
+                        torch.zeros((4, s_max + 1), dtype=torch.int32, device=dev),
+                        torch.zeros((4, s_max), dtype=torch.int32, device=dev),
+                        torch.zeros((4, 1), dtype=torch.int32, device=dev),
+                        torch.zeros((4, s_max), dtype=torch.int32, device=dev),
+                        torch.zeros((4, s_max), dtype=torch.int32, device=dev),
+                        torch.ones((4, s_max), dtype=torch.bool, device=dev),
+                        torch.zeros(r_max, dtype=torch.int32, device=dev),
+                    )
+                    synchronize(dev)
+                    _ = out[0, 0].item()
+                    self.graphs[("tree", T)] = True
+                    compiled += 1
+                except Exception as exc:
+                    log.warning("TPU prefix-tree warmup T=%d failed (%s: %s)", T, type(exc).__name__, str(exc)[:300])
+            msg = f"initialized TPU prefix-tree radix arena and compiled {compiled} tree graph(s) in {time.perf_counter() - t0:.1f}s"
+        else:
+            msg = "initialized TPU experimental prefix-tree radix arena"
         if log_fn is not None:
             log_fn(msg)
         else:
@@ -329,7 +384,13 @@ class TpuRequestGraphs:
             return None
         if not hasattr(self.bb, "forward_tree"):
             return None
-        return self.bb.forward_tree(reqs)
+        return self.bb.forward_tree(
+            reqs,
+            flat_ladder=self.flat_ladder,
+            s_max=max(self.p_max, self.b_max),
+            r_max=self.r_max,
+            step_fn=self._tree_compiled_fn,
+        )
 
     @torch.inference_mode()
     def run_flat(self, reqs: list, media: Any = None) -> torch.Tensor | None:

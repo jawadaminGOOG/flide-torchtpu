@@ -18,7 +18,12 @@ from ..device import configure_dynamo_for_tpu, dist_all_reduce, is_tpu_device, r
 from ..kernels.fork_attention import fork_attention, get_tpu_fork_attn_op
 from ..kernels.fork_attention_paged import get_tpu_paged_3span_attn_op, paged_3span_attention
 from ..kernels.fp8 import TpuFp8Weight, mm
-from ..kernels.gdn import GdnTreeLevelSpec, gdn_flat_two_pass, gdn_tree_forward, get_tpu_gdn_op
+from ..kernels.gdn import (
+    gdn_flat_two_pass,
+    gdn_tree_level_step,
+    get_tpu_gdn_op,
+    get_tpu_gdn_tree_level_op,
+)
 from ..kernels.pointwise import add_rms, gate_out, gated_rms, qk_norm_rope, rms_norm, swiglu
 from ..loader import load_qwen35_weights
 from ..radix_arena import (
@@ -365,6 +370,19 @@ class Qwen35Tpu(_FlideBackbone):
                         m.num_k_heads, m.num_v_heads, m.head_k_dim, m.head_v_dim,
                         int(w["conv_w"].shape[-1]), use_pallas,
                     )
+                    if self.experimental_prefix_tree and w["conv_b"] is None:
+                        w["gdn_tree_op"] = get_tpu_gdn_tree_level_op(
+                            m.num_k_heads, m.num_v_heads, m.head_k_dim, m.head_v_dim,
+                            int(w["conv_w"].shape[-1]),
+                            mark_dtype=self.session_mark_dtype,
+                            donate_pools=False,
+                        )
+                        w["gdn_tree_op_compiled"] = get_tpu_gdn_tree_level_op(
+                            m.num_k_heads, m.num_v_heads, m.head_k_dim, m.head_v_dim,
+                            int(w["conv_w"].shape[-1]),
+                            mark_dtype=self.session_mark_dtype,
+                            donate_pools=True,
+                        )
             else:
                 m = layer.self_attn
                 hd = m.head_dim
@@ -493,51 +511,125 @@ class Qwen35Tpu(_FlideBackbone):
         return self.radix_arena.apply_step_plan(plan)
 
     @staticmethod
-    def _scatter_tree_kv(
-        k: torch.Tensor,
-        v: torch.Tensor,
-        k_pool: torch.Tensor,
-        v_pool: torch.Tensor,
-        aligned_writes: list[tuple[int, int, tuple[int, ...]]],
-        transient_writes: list[tuple[int, int, list[int], int]],
-    ) -> None:
-        """Write live `[T_live, H_kv, D]` K/V into static `[H_kv, max_pages+1, 128, D]` arena pools."""
-        k_t = k.to(dtype=k_pool.dtype)
-        v_t = v.to(dtype=v_pool.dtype)
-        for tok_s, tok_e, phys_pages in aligned_writes:
-            n_p = len(phys_pages)
-            if n_p == 0:
-                continue
-            kp = k_t[tok_s:tok_e].view(n_p, TPU_PAGE, k_t.shape[1], k_t.shape[2]).permute(2, 0, 1, 3)
-            vp = v_t[tok_s:tok_e].view(n_p, TPU_PAGE, v_t.shape[1], v_t.shape[2]).permute(2, 0, 1, 3)
-            if n_p == 1:
-                k_pool[:, phys_pages[0]].copy_(kp[:, 0])
-                v_pool[:, phys_pages[0]].copy_(vp[:, 0])
+    def _select_tree_p_bucket(n_pages: int) -> int:
+        p = 16
+        while p < n_pages:
+            p *= 2
+        return p
+
+    def forward_tree_tensors(
+        self,
+        ids: torch.Tensor,            # [T_bucket] int32
+        pos: torch.Tensor,            # [T_bucket] int32
+        ranges: torch.Tensor,         # [6, T_bucket] int32
+        page_table: torch.Tensor,     # [P_bucket] int32
+        kv_write_idx: torch.Tensor,   # [T_bucket] int32 (0 = dump slot 0; >=128 = phys_page*128 + slot)
+        lvl_seg_cu: torch.Tensor,     # [4, S_MAX + 1] int32
+        lvl_seg_lens: torch.Tensor,   # [4, S_MAX] int32
+        lvl_n_segs: torch.Tensor,     # [4, 1] int32
+        lvl_read_idx: torch.Tensor,   # [4, S_MAX] int32
+        lvl_write_idx: torch.Tensor,  # [4, S_MAX] int32
+        lvl_skip_wb: torch.Tensor,    # [4, S_MAX] bool
+        reads: torch.Tensor,          # [R_MAX] int32
+    ) -> torch.Tensor:
+        """Pure-tensor static-bucket compiled body for 3-level prefix-tree execution over `self.radix_arena`."""
+        arena = self.radix_arena
+        assert arena is not None
+        T_bucket = ids.shape[0]
+        kv_write_long = kv_write_idx.long()
+        is_compiling = bool(getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)())
+
+        h = self.lm.embed_tokens(ids.long())
+        pos3 = pos.long().view(1, 1, T_bucket).expand(3, 1, T_bucket)
+        cos, sin = self.lm.rotary_emb(h.unsqueeze(0), pos3)
+        cos, sin = cos[0], sin[0]
+
+        x = rms_norm(h, self.layers[0].input_layernorm.weight, self.layers[0].input_layernorm.eps)
+        attn_idx = 0
+        gdn_idx = 0
+        for i in range(self.num_layers):
+            layer = self.layers[i]
+            w = self._w[i]
+            if self.layer_types[i] == "linear_attention":
+                m = layer.linear_attn
+                n_kq, n_v, d_k, d_v, kd, vd = w["gdn_dims"]
+                cd = 2 * kd + vd
+                p = mm(x, w["in"])
+                qkv = p[:, :cd]
+                z = p[:, cd : cd + vd]
+                b = p[:, cd + vd : cd + vd + n_v]
+                a = p[:, cd + vd + n_v :]
+                cp = arena.conv_pools[gdn_idx]
+                rp = arena.rec_pools[gdn_idx]
+                gdn_op = w.get("gdn_tree_op_compiled") if is_compiling else w.get("gdn_tree_op")
+                o = torch.zeros(T_bucket, n_v, d_v, dtype=qkv.dtype, device=qkv.device)
+                for lv in range(4):
+                    o, cp, rp = gdn_tree_level_step(
+                        qkv, b, a, w["conv_w"], w["conv_b"], w["A_log"], w["dt_bias"],
+                        cp, rp,
+                        lvl_seg_cu[lv], lvl_seg_lens[lv], lvl_n_segs[lv],
+                        lvl_read_idx[lv], lvl_write_idx[lv],
+                        n_kq, n_v, d_k, d_v,
+                        skip_writeback=lvl_skip_wb[lv],
+                        mark_dtype=self.session_mark_dtype,
+                        out=o,
+                        tpu_op=gdn_op,
+                    )
+                y = gated_rms(o, z, m.norm.weight, m.norm.variance_epsilon)
+                d = mm(y, w["out"])
+                gdn_idx += 1
             else:
-                idx = torch.tensor(phys_pages, dtype=torch.long, device=k_pool.device)
-                k_pool.index_copy_(1, idx, kp)
-                v_pool.index_copy_(1, idx, vp)
-        for tok_s, tok_e, phys_list, slot_off in transient_writes:
-            cur = tok_s
-            off = slot_off
-            p_i = 0
-            while cur < tok_e:
-                take = min(TPU_PAGE - off, tok_e - cur)
-                pid = phys_list[p_i]
-                k_pool[:, pid, off : off + take].copy_(k_t[cur : cur + take].permute(1, 0, 2))
-                v_pool[:, pid, off : off + take].copy_(v_t[cur : cur + take].permute(1, 0, 2))
-                cur += take
-                off = 0
-                p_i += 1
+                m = layer.self_attn
+                nh, nkv, hd = w["heads"]
+                p = mm(x, w["qkv"])
+                qg = p[:, : nh * 2 * hd].view(T_bucket, nh, 2 * hd)
+                q, gate = qg[..., :hd], qg[..., hd:]
+                k = p[:, nh * 2 * hd : nh * 2 * hd + nkv * hd].view(T_bucket, nkv, hd)
+                v = p[:, nh * 2 * hd + nkv * hd :].view(T_bucket, nkv, hd)
+                q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, m.q_norm.eps)
+                k_pool = arena.k_pools[attn_idx]
+                v_pool = arena.v_pools[attn_idx]
+                k_pool.view(nkv, -1, hd).index_copy_(1, kv_write_long, k.to(k_pool.dtype).permute(1, 0, 2))
+                v_pool.view(nkv, -1, hd).index_copy_(1, kv_write_long, v.to(v_pool.dtype).permute(1, 0, 2))
+                o = paged_3span_attention(
+                    q,
+                    k_pool,
+                    v_pool,
+                    page_table,
+                    ranges,
+                    w["scaling"],
+                    tpu_op=w.get("paged_attn_op"),
+                )
+                d = mm(gate_out(o, gate), w["o"])
+                attn_idx += 1
+
+            h, x_mlp = add_rms(h, d, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.eps)
+            d_mlp = mm(swiglu(mm(x_mlp, w["gate_up"]), w["inter"]), w["down"])
+            if i + 1 < self.num_layers:
+                n_next = self.layers[i + 1].input_layernorm
+                h, x = add_rms(h, d_mlp, n_next.weight, n_next.eps)
+            else:
+                h = (h.float() + d_mlp.float()).to(h.dtype)
+
+        h_reads = h.index_select(0, reads.long())
+        return rms_norm(h_reads, self.lm.norm.weight, self.lm.norm.eps)
 
     @torch.inference_mode()
-    def forward_tree(self, reqs: list) -> torch.Tensor | None:
-        """Live 3-level prefix-tree execution using `TPURadixKVArena`, `paged_3span_attention`, and `gdn_tree_forward`.
+    def forward_tree(
+        self,
+        reqs: list,
+        *,
+        flat_ladder: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384, 20480),
+        s_max: int = 256,
+        r_max: int = 1024,
+        step_fn: Any = None,
+    ) -> torch.Tensor | None:
+        """Live 3-level prefix-tree execution using `TPURadixKVArena`, `paged_3span_attention`, and `gdn_tree_level_step`.
 
-        Supports both W4 shared-rubric bursts (in-batch shared-prefix deduplication) and W5
-        multi-step agent sessions (resuming KV pages & GDN state marks across turns).
-        Returns `None` to fall back cleanly to flat graphs when requests are non-causal or
-        cannot fit in the arena.
+        Pads all device tensors to static `(T_bucket, P_bucket, S_MAX, R_MAX)` buckets so TPU
+        execution runs through a compiled XLA graph without per-request recompilation.
+        Returns `None` to fall back cleanly to flat graphs when requests are non-causal,
+        exceed bucket limits, or cannot fit in the arena.
         """
         if not self.experimental_prefix_tree or not reqs:
             return None
@@ -664,21 +756,25 @@ class Qwen35Tpu(_FlideBackbone):
                 m_pin = arena.match_and_pin(root_full, step_id=step_id)
                 pinned_nids.update(m_pin.node_ids)
                 root_pages = ins.page_ids[r_pos // TPU_PAGE :]
-                root_mark = ins.mark_slots[-1] if ins.mark_slots else m_pin.mark_slot
+                eff_mark = (ins.mark_slots[-1] if ins.mark_slots else m_pin.mark_slot) if has_gdn else DUMP_MARK_IDX
+                # Only write back GDN mark when newly allocated (never overwrite a pre-existing mark!)
+                write_mark = ins.mark_slots[-1] if (has_gdn and ins.mark_slots) else DUMP_MARK_IDX
                 seg_idx = len(l0_segs)
                 l0_segs.append({
                     "tokens": ref_pre[r_pos:root_end],
                     "pos_start": r_pos,
                     "cached_pages": resume_pages_list[members[0]],
                     "pages": root_pages,
+                    "new_pages": set(ins.new_page_ids),
                     "read_mark": resume_mark_list[members[0]],
-                    "write_mark": root_mark if has_gdn else DUMP_MARK_IDX,
+                    "write_mark": write_mark,
+                    "eff_mark": eff_mark,
                 })
                 for j in members:
                     req_l0_idx[j] = seg_idx
                     req_l1_start[j] = root_end
                     req_l1_parent_pages[j] = resume_pages_list[j] + root_pages
-                    req_l1_parent_mark[j] = root_mark if has_gdn else DUMP_MARK_IDX
+                    req_l1_parent_mark[j] = eff_mark
 
             # Level 1 segments: per-request remaining aligned prefix blocks (deduplicated)
             l1_segs: list[dict[str, Any]] = []
@@ -699,7 +795,7 @@ class Qwen35Tpu(_FlideBackbone):
                     req_l1_idx[j] = seg_idx
                     seg = l1_segs[seg_idx]
                     req_post_aligned_pages[j] = req_l1_parent_pages[j] + seg["pages"]
-                    req_post_aligned_mark[j] = seg["write_mark"]
+                    req_post_aligned_mark[j] = seg["eff_mark"]
                     continue
                 full_aligned = pre[:a_end]
                 ins = arena.insert(full_aligned, save_terminal_mark=has_gdn)
@@ -708,7 +804,8 @@ class Qwen35Tpu(_FlideBackbone):
                 m_pin = arena.match_and_pin(full_aligned, step_id=step_id)
                 pinned_nids.update(m_pin.node_ids)
                 l1_pages = ins.page_ids[s_pos // TPU_PAGE :]
-                l1_mark = ins.mark_slots[-1] if ins.mark_slots else m_pin.mark_slot
+                eff_mark = (ins.mark_slots[-1] if ins.mark_slots else m_pin.mark_slot) if has_gdn else DUMP_MARK_IDX
+                write_mark = ins.mark_slots[-1] if (has_gdn and ins.mark_slots) else DUMP_MARK_IDX
                 seg_idx = len(l1_segs)
                 l1_dedup[dkey] = seg_idx
                 l1_segs.append({
@@ -717,17 +814,17 @@ class Qwen35Tpu(_FlideBackbone):
                     "l0_idx": req_l0_idx[j],
                     "cached_pages": req_l1_parent_pages[j],
                     "pages": l1_pages,
+                    "new_pages": set(ins.new_page_ids),
                     "read_mark": req_l1_parent_mark[j],
-                    "write_mark": l1_mark if has_gdn else DUMP_MARK_IDX,
+                    "write_mark": write_mark,
+                    "eff_mark": eff_mark,
                 })
                 req_l1_idx[j] = seg_idx
                 req_post_aligned_pages[j] = req_l1_parent_pages[j] + l1_pages
-                req_post_aligned_mark[j] = l1_mark if has_gdn else DUMP_MARK_IDX
+                req_post_aligned_mark[j] = eff_mark
 
             # Phase C: Sub-page remainders (Level 2) & Leaf branches (Level 3)
-            # Allocate logical page_table spans + transient pages/marks
             page_table_list: list[int] = []
-            # Span 0 placement: cached_pages (+ l0_pages)
             l0_span0: list[tuple[int, int]] = []
             for seg in l0_segs:
                 c_start = len(page_table_list) * TPU_PAGE
@@ -740,7 +837,6 @@ class Qwen35Tpu(_FlideBackbone):
                 seg["kv_r_end"] = r_end
                 l0_span0.append((c_start, r_end))
 
-            # For requests WITHOUT a Level 0 root, place their cached_pages once (deduplicated)
             cached_span_map: dict[tuple[int, ...], tuple[int, int]] = {}
             req_span0: list[tuple[int, int]] = []
             for j in range(n_req):
@@ -758,16 +854,12 @@ class Qwen35Tpu(_FlideBackbone):
                             cached_span_map[cp] = (s0, s1)
                         req_span0.append(cached_span_map[cp])
 
-            # Span 1 placement: Level 1 aligned pages + Level 2 sub-page remainder (contiguous per request!)
             l1_kv_base: dict[int, tuple[int, int]] = {}
-            # First check which Level 1 segs are shared vs single-request with remainder
             l2_segs: list[dict[str, Any]] = []
             req_span1: list[tuple[int, int]] = [(0, 0)] * n_req
             req_pre_end_mark: list[int] = list(req_post_aligned_mark)
             req_l2_idx: list[int | None] = [None] * n_req
 
-            # Place unique Level 1 aligned segments that have NO remainder first; for those WITH remainder,
-            # place [l1_pages, rem_trans_page] contiguously in page_table so Span 1 covers both!
             for j, (pre, sufs, _, _) in enumerate(norm_items):
                 a_end = align_end_list[j]
                 rem_toks = pre[a_end:]
@@ -783,7 +875,6 @@ class Qwen35Tpu(_FlideBackbone):
                             seg1["kv_start"] = s0
                         req_span1[j] = l1_kv_base[l1_i]
                     else:
-                        # Contiguous [l1_pages, rem_page] in page_table
                         s0 = len(page_table_list) * TPU_PAGE
                         page_table_list.extend(seg1["pages"])
                         rem_kv_start = len(page_table_list) * TPU_PAGE
@@ -839,7 +930,6 @@ class Qwen35Tpu(_FlideBackbone):
                     req_span1[j] = (rem_kv_start, rem_kv_start + len(rem_toks))
                     req_pre_end_mark[j] = tm if (has_gdn and len(sufs) > 0) else req_post_aligned_mark[j]
 
-            # Span 2 placement: pack ALL non-empty leaf branches densely into shared transient pages
             total_br_toks = sum(len(s) for _, sufs, _, _ in norm_items for s in sufs)
             n_br_pages = (total_br_toks + TPU_PAGE - 1) // TPU_PAGE
             br_pages: list[int] = []
@@ -874,7 +964,7 @@ class Qwen35Tpu(_FlideBackbone):
                     })
                     br_cursor += m_len
 
-            # Phase D: Assemble flat live token stream in strict level order [L0, L1, L2, L3]
+            # Phase D: Select static buckets (T_bucket, P_bucket, S_MAX, R_MAX) & stage padded tensors
             T_live = (
                 sum(len(s["tokens"]) for s in l0_segs)
                 + sum(len(s["tokens"]) for s in l1_segs)
@@ -884,19 +974,51 @@ class Qwen35Tpu(_FlideBackbone):
             if T_live == 0 or len(page_table_list) == 0:
                 return None
 
-            ids_np = np.zeros(T_live, dtype=np.int32)
-            pos_np = np.zeros(T_live, dtype=np.int32)
-            ranges_np = np.zeros((6, T_live), dtype=np.int32)
-            aligned_writes: list[tuple[int, int, tuple[int, ...]]] = []
-            transient_writes: list[tuple[int, int, list[int], int]] = []
-            levels_specs: list[GdnTreeLevelSpec] = []
-            dev = self.device
+            T_bucket = next((t for t in flat_ladder if t >= T_live), None)
+            if T_bucket is None:
+                return None
+            if max(len(l0_segs), len(l1_segs), len(l2_segs), len(l3_segs)) > s_max:
+                return None
+            P_bucket = self._select_tree_p_bucket(len(page_table_list))
+
+            ids_np = np.zeros(T_bucket, dtype=np.int32)
+            pos_np = np.zeros(T_bucket, dtype=np.int32)
+            ranges_np = np.zeros((6, T_bucket), dtype=np.int32)
+            kv_write_np = np.zeros(T_bucket, dtype=np.int32)  # 0 = dump slot 0 (no-op for padded/cached tokens)
+            pt_np = np.full(P_bucket, DUMP_PAGE_IDX, dtype=np.int32)
+            pt_np[: len(page_table_list)] = page_table_list
+
+            lvl_cu_np = np.zeros((4, s_max + 1), dtype=np.int32)
+            lvl_lens_np = np.zeros((4, s_max), dtype=np.int32)
+            lvl_n_np = np.zeros((4, 1), dtype=np.int32)
+            lvl_r_np = np.zeros((4, s_max), dtype=np.int32)
+            lvl_w_np = np.zeros((4, s_max), dtype=np.int32)
+            lvl_skip_np = np.ones((4, s_max), dtype=np.bool_)
+
+            def _fill_aligned_kv_idx(tok_s: int, pages: tuple[int, ...], new_pages: set[int]) -> None:
+                # Only emit KV scatter writes for newly allocated pages (never overwrite cached pages!)
+                for bi, pid in enumerate(pages):
+                    if pid in new_pages:
+                        s_i = tok_s + bi * TPU_PAGE
+                        kv_write_np[s_i : s_i + TPU_PAGE] = pid * TPU_PAGE + np.arange(TPU_PAGE, dtype=np.int32)
+
+            def _fill_transient_kv_idx(tok_s: int, tok_e: int, phys_list: list[int], slot_off: int) -> None:
+                cur = tok_s
+                off = slot_off
+                p_i = 0
+                while cur < tok_e:
+                    take = min(TPU_PAGE - off, tok_e - cur)
+                    pid = phys_list[p_i]
+                    kv_write_np[cur : cur + take] = pid * TPU_PAGE + np.arange(off, off + take, dtype=np.int32)
+                    cur += take
+                    off = 0
+                    p_i += 1
 
             at = 0
             l0_tok_ranges: list[tuple[int, int]] = []
             if l0_segs:
-                cu, lens, r_idx, w_idx, skip = [at], [], [], [], []
-                for seg in l0_segs:
+                lvl_cu_np[0, 0] = at
+                for si, seg in enumerate(l0_segs):
                     toks = seg["tokens"]
                     n = len(toks)
                     ar = np.arange(n, dtype=np.int32)
@@ -904,27 +1026,21 @@ class Qwen35Tpu(_FlideBackbone):
                     pos_np[at : at + n] = seg["pos_start"] + ar
                     ranges_np[0, at : at + n] = seg["kv_c_start"]
                     ranges_np[1, at : at + n] = seg["kv_r_start"] + ar + 1
-                    aligned_writes.append((at, at + n, seg["pages"]))
+                    _fill_aligned_kv_idx(at, seg["pages"], seg["new_pages"])
                     l0_tok_ranges.append((at, at + n))
                     at += n
-                    cu.append(at)
-                    lens.append(n)
-                    r_idx.append(seg["read_mark"])
-                    w_idx.append(seg["write_mark"])
-                    skip.append(seg["write_mark"] == DUMP_MARK_IDX)
-                levels_specs.append(GdnTreeLevelSpec(
-                    seg_cu=torch.tensor(cu, dtype=torch.int32, device=dev),
-                    seg_lens=torch.tensor(lens, dtype=torch.int32, device=dev),
-                    n_segs=len(l0_segs),
-                    read_state_indices=torch.tensor(r_idx, dtype=torch.int32, device=dev),
-                    write_state_indices=torch.tensor(w_idx, dtype=torch.int32, device=dev),
-                    skip_writeback=torch.tensor(skip, dtype=torch.bool, device=dev),
-                ))
+                    lvl_cu_np[0, si + 1] = at
+                    lvl_lens_np[0, si] = n
+                    lvl_r_np[0, si] = seg["read_mark"]
+                    lvl_w_np[0, si] = seg["write_mark"]
+                    lvl_skip_np[0, si] = seg["write_mark"] == DUMP_MARK_IDX
+                lvl_cu_np[0, len(l0_segs) + 1 :] = at
+                lvl_n_np[0, 0] = len(l0_segs)
 
             l1_tok_ranges: list[tuple[int, int]] = []
             if l1_segs:
-                cu, lens, r_idx, w_idx, skip = [at], [], [], [], []
-                for seg in l1_segs:
+                lvl_cu_np[1, 0] = at
+                for si, seg in enumerate(l1_segs):
                     toks = seg["tokens"]
                     n = len(toks)
                     ar = np.arange(n, dtype=np.int32)
@@ -940,27 +1056,21 @@ class Qwen35Tpu(_FlideBackbone):
                     ranges_np[1, at : at + n] = s0_hi
                     ranges_np[2, at : at + n] = seg["kv_start"]
                     ranges_np[3, at : at + n] = seg["kv_start"] + ar + 1
-                    aligned_writes.append((at, at + n, seg["pages"]))
+                    _fill_aligned_kv_idx(at, seg["pages"], seg["new_pages"])
                     l1_tok_ranges.append((at, at + n))
                     at += n
-                    cu.append(at)
-                    lens.append(n)
-                    r_idx.append(seg["read_mark"])
-                    w_idx.append(seg["write_mark"])
-                    skip.append(seg["write_mark"] == DUMP_MARK_IDX)
-                levels_specs.append(GdnTreeLevelSpec(
-                    seg_cu=torch.tensor(cu, dtype=torch.int32, device=dev),
-                    seg_lens=torch.tensor(lens, dtype=torch.int32, device=dev),
-                    n_segs=len(l1_segs),
-                    read_state_indices=torch.tensor(r_idx, dtype=torch.int32, device=dev),
-                    write_state_indices=torch.tensor(w_idx, dtype=torch.int32, device=dev),
-                    skip_writeback=torch.tensor(skip, dtype=torch.bool, device=dev),
-                ))
+                    lvl_cu_np[1, si + 1] = at
+                    lvl_lens_np[1, si] = n
+                    lvl_r_np[1, si] = seg["read_mark"]
+                    lvl_w_np[1, si] = seg["write_mark"]
+                    lvl_skip_np[1, si] = seg["write_mark"] == DUMP_MARK_IDX
+                lvl_cu_np[1, len(l1_segs) + 1 :] = at
+                lvl_n_np[1, 0] = len(l1_segs)
 
             l2_tok_ranges: list[tuple[int, int]] = []
             if l2_segs:
-                cu, lens, r_idx, w_idx, skip = [at], [], [], [], []
-                for seg in l2_segs:
+                lvl_cu_np[2, 0] = at
+                for si, seg in enumerate(l2_segs):
                     toks = seg["tokens"]
                     n = len(toks)
                     ar = np.arange(n, dtype=np.int32)
@@ -971,27 +1081,21 @@ class Qwen35Tpu(_FlideBackbone):
                     ranges_np[1, at : at + n] = s0_hi
                     ranges_np[2, at : at + n] = seg["span1_lo"]
                     ranges_np[3, at : at + n] = seg["kv_start"] + ar + 1
-                    transient_writes.append((at, at + n, seg["phys_pages"], seg["slot_off"]))
+                    _fill_transient_kv_idx(at, at + n, seg["phys_pages"], seg["slot_off"])
                     l2_tok_ranges.append((at, at + n))
                     at += n
-                    cu.append(at)
-                    lens.append(n)
-                    r_idx.append(seg["read_mark"])
-                    w_idx.append(seg["write_mark"])
-                    skip.append(seg["skip_wb"])
-                levels_specs.append(GdnTreeLevelSpec(
-                    seg_cu=torch.tensor(cu, dtype=torch.int32, device=dev),
-                    seg_lens=torch.tensor(lens, dtype=torch.int32, device=dev),
-                    n_segs=len(l2_segs),
-                    read_state_indices=torch.tensor(r_idx, dtype=torch.int32, device=dev),
-                    write_state_indices=torch.tensor(w_idx, dtype=torch.int32, device=dev),
-                    skip_writeback=torch.tensor(skip, dtype=torch.bool, device=dev),
-                ))
+                    lvl_cu_np[2, si + 1] = at
+                    lvl_lens_np[2, si] = n
+                    lvl_r_np[2, si] = seg["read_mark"]
+                    lvl_w_np[2, si] = seg["write_mark"]
+                    lvl_skip_np[2, si] = seg["skip_wb"]
+                lvl_cu_np[2, len(l2_segs) + 1 :] = at
+                lvl_n_np[2, 0] = len(l2_segs)
 
             br_tok_map: dict[tuple[int, int], int] = {}
             if l3_segs:
-                cu, lens, r_idx, w_idx, skip = [at], [], [], [], []
-                for seg in l3_segs:
+                lvl_cu_np[3, 0] = at
+                for si, seg in enumerate(l3_segs):
                     toks = seg["tokens"]
                     n = len(toks)
                     ar = np.arange(n, dtype=np.int32)
@@ -1005,27 +1109,20 @@ class Qwen35Tpu(_FlideBackbone):
                     ranges_np[3, at : at + n] = s1_hi
                     ranges_np[4, at : at + n] = seg["kv_start"]
                     ranges_np[5, at : at + n] = seg["kv_start"] + ar + 1
-                    transient_writes.append((at, at + n, seg["phys_pages"], seg["slot_off"]))
+                    _fill_transient_kv_idx(at, at + n, seg["phys_pages"], seg["slot_off"])
                     br_tok_map[(seg["req_idx"], seg["branch_idx"])] = at
                     at += n
-                    cu.append(at)
-                    lens.append(n)
-                    r_idx.append(seg["read_mark"])
-                    w_idx.append(DUMP_MARK_IDX)
-                    skip.append(True)
-                levels_specs.append(GdnTreeLevelSpec(
-                    seg_cu=torch.tensor(cu, dtype=torch.int32, device=dev),
-                    seg_lens=torch.tensor(lens, dtype=torch.int32, device=dev),
-                    n_segs=len(l3_segs),
-                    read_state_indices=torch.tensor(r_idx, dtype=torch.int32, device=dev),
-                    write_state_indices=torch.tensor(w_idx, dtype=torch.int32, device=dev),
-                    skip_writeback=torch.tensor(skip, dtype=torch.bool, device=dev),
-                ))
+                    lvl_cu_np[3, si + 1] = at
+                    lvl_lens_np[3, si] = n
+                    lvl_r_np[3, si] = seg["read_mark"]
+                    lvl_w_np[3, si] = DUMP_MARK_IDX
+                    lvl_skip_np[3, si] = True
+                lvl_cu_np[3, len(l3_segs) + 1 :] = at
+                lvl_n_np[3, 0] = len(l3_segs)
 
             assert at == T_live
 
             def _pre_pos_to_live_tok(req_j: int, p_pos: int) -> int:
-                # Resolve a live prefix position in request req_j to its flat token index in [0, T_live)
                 a_end = align_end_list[req_j]
                 if p_pos >= a_end:
                     l2_i = req_l2_idx[req_j]
@@ -1057,86 +1154,40 @@ class Qwen35Tpu(_FlideBackbone):
                             for a in (b_spots[k] if b_spots is not None else (len(sfx) - 1,)):
                                 reads_list.append(b_start + a)
 
-            # Execute layers with paged 3-span attention + tree GDN over arena pools
-            ids_t = torch.from_numpy(ids_np).to(dev)
-            pos_t = torch.from_numpy(pos_np).to(dev)
-            ranges_t = torch.from_numpy(ranges_np).to(dev)
-            pt_t = torch.tensor(page_table_list, dtype=torch.int32, device=dev)
-            reads_t = torch.tensor(reads_list, dtype=torch.int32, device=dev)
+            n_reads = len(reads_list)
+            if n_reads > r_max:
+                return None
+            reads_np = np.zeros(r_max, dtype=np.int32)
+            reads_np[:n_reads] = reads_list
 
-            h = self.lm.embed_tokens(ids_t.long())
-            pos3 = pos_t.long().view(1, 1, T_live).expand(3, 1, T_live)
-            cos, sin = self.lm.rotary_emb(h.unsqueeze(0), pos3)
-            cos, sin = cos[0], sin[0]
+            self._last_tree_bucket = (T_bucket, P_bucket, s_max, r_max)
+            self._last_tree_kv_written_pages = {int(v // TPU_PAGE) for v in kv_write_np.tolist() if v >= TPU_PAGE}
 
-            x = rms_norm(h, self.layers[0].input_layernorm.weight, self.layers[0].input_layernorm.eps)
-            attn_idx = 0
-            gdn_idx = 0
-            for i in range(self.num_layers):
-                layer = self.layers[i]
-                w = self._w[i]
-                if self.layer_types[i] == "linear_attention":
-                    m = layer.linear_attn
-                    n_kq, n_v, d_k, d_v, kd, vd = w["gdn_dims"]
-                    cd = 2 * kd + vd
-                    p = mm(x, w["in"])
-                    qkv = p[:, :cd]
-                    z = p[:, cd : cd + vd]
-                    b = p[:, cd + vd : cd + vd + n_v]
-                    a = p[:, cd + vd + n_v :]
-                    o, _, _ = gdn_tree_forward(
-                        qkv, b, a, w["conv_w"], w["conv_b"], w["A_log"], w["dt_bias"],
-                        levels_specs, n_kq, n_v, d_k, d_v,
-                        conv_pool=arena.conv_pools[gdn_idx],
-                        rec_pool=arena.rec_pools[gdn_idx],
-                        mark_dtype=self.session_mark_dtype,
-                    )
-                    y = gated_rms(o, z, m.norm.weight, m.norm.variance_epsilon)
-                    d = mm(y, w["out"])
-                    gdn_idx += 1
-                else:
-                    m = layer.self_attn
-                    nh, nkv, hd = w["heads"]
-                    p = mm(x, w["qkv"])
-                    qg = p[:, : nh * 2 * hd].view(T_live, nh, 2 * hd)
-                    q, gate = qg[..., :hd], qg[..., hd:]
-                    k = p[:, nh * 2 * hd : nh * 2 * hd + nkv * hd].view(T_live, nkv, hd)
-                    v = p[:, nh * 2 * hd + nkv * hd :].view(T_live, nkv, hd)
-                    q, k = qk_norm_rope(q, k, cos, sin, m.q_norm.weight, m.k_norm.weight, m.q_norm.eps)
-                    self._scatter_tree_kv(
-                        k, v, arena.k_pools[attn_idx], arena.v_pools[attn_idx],
-                        aligned_writes, transient_writes,
-                    )
-                    o = paged_3span_attention(
-                        q,
-                        arena.k_pools[attn_idx],
-                        arena.v_pools[attn_idx],
-                        pt_t,
-                        ranges_t,
-                        w["scaling"],
-                        tpu_op=w.get("paged_attn_op"),
-                    )
-                    d = mm(gate_out(o, gate), w["o"])
-                    attn_idx += 1
-
-                h, x_mlp = add_rms(h, d, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.eps)
-                d_mlp = mm(swiglu(mm(x_mlp, w["gate_up"]), w["inter"]), w["down"])
-                if i + 1 < self.num_layers:
-                    n_next = self.layers[i + 1].input_layernorm
-                    h, x = add_rms(h, d_mlp, n_next.weight, n_next.eps)
-                else:
-                    h = (h.float() + d_mlp.float()).to(h.dtype)
-
+            dev = self.device
+            exec_fn = step_fn if step_fn is not None else self.forward_tree_tensors
+            out_all = exec_fn(
+                torch.from_numpy(ids_np).to(dev),
+                torch.from_numpy(pos_np).to(dev),
+                torch.from_numpy(ranges_np).to(dev),
+                torch.from_numpy(pt_np).to(dev),
+                torch.from_numpy(kv_write_np).to(dev),
+                torch.from_numpy(lvl_cu_np).to(dev),
+                torch.from_numpy(lvl_lens_np).to(dev),
+                torch.from_numpy(lvl_n_np).to(dev),
+                torch.from_numpy(lvl_r_np).to(dev),
+                torch.from_numpy(lvl_w_np).to(dev),
+                torch.from_numpy(lvl_skip_np).to(dev),
+                torch.from_numpy(reads_np).to(dev),
+            )
             did_insert_unwritten = False
-            h_reads = h.index_select(0, reads_t.long())
-            return rms_norm(h_reads, self.lm.norm.weight, self.lm.norm.eps)
+            return out_all[:n_reads]
         except MemoryError:
-            if did_insert_unwritten:
-                arena.reset()
             log.warning("TPURadixKVArena insufficient capacity for step; falling back to flat graphs")
             return None
         finally:
-            if not did_insert_unwritten:
+            if did_insert_unwritten:
+                arena.reset()
+            else:
                 arena.free_transient_pages(trans_pages)
                 arena.free_transient_marks(trans_marks)
                 arena.release_step(step_id)

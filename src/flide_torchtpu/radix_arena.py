@@ -412,10 +412,15 @@ class TPURadixKVArena:
 
         # Resolve max_pages, max_marks, and unified budget_bytes
         dump_bytes = 0
+        deducted_dump_mark = False
         if allocate_buffers and max_pages is None and budget_bytes is not None:
             # Index 0 is eagerly reserved as dump page (and dump mark when GDN marks are enabled)
             has_gdn_marks = self.num_gdn_layers > 0 and self.mark_slot_bytes > 0 and (max_marks is None or max_marks > 0)
+            if has_gdn_marks and max_marks is None and int(budget_bytes) - self.kv_page_bytes - self.mark_slot_bytes < self.kv_page_bytes:
+                # Budget cannot fit dump mark + >=2 KV pages; drop GDN marks rather than failing needlessly
+                has_gdn_marks = False
             dump_bytes = self.kv_page_bytes + (self.mark_slot_bytes if has_gdn_marks else 0)
+            deducted_dump_mark = bool(has_gdn_marks)
 
         if max_pages is None:
             if budget_bytes is None:
@@ -426,7 +431,7 @@ class TPURadixKVArena:
                     f"budget_bytes ({budget_bytes}) is smaller than one KV page ({self.kv_page_bytes}) "
                     f"plus dump slot overhead ({dump_bytes})"
                 )
-            if self.num_gdn_layers > 0 and self.mark_slot_bytes > 0:
+            if self.num_gdn_layers > 0 and self.mark_slot_bytes > 0 and (not allocate_buffers or deducted_dump_mark or max_marks is not None):
                 if max_marks is not None:
                     rem = usable_budget - max_marks * self.mark_slot_bytes
                     if rem < self.kv_page_bytes:
@@ -443,6 +448,12 @@ class TPURadixKVArena:
                     while max_pages * self.kv_page_bytes + max_marks * self.mark_slot_bytes > usable_budget and max_marks > 0:
                         max_marks -= 1
                         max_pages = (usable_budget - max_marks * self.mark_slot_bytes) // self.kv_page_bytes
+                    # If max_marks shrank to 0, GDN pools are not allocated -> refund dump mark overhead
+                    if max_marks == 0 and deducted_dump_mark:
+                        dump_bytes = self.kv_page_bytes
+                        deducted_dump_mark = False
+                        usable_budget = int(budget_bytes) - dump_bytes
+                        max_pages = usable_budget // self.kv_page_bytes
             else:
                 max_pages = usable_budget // self.kv_page_bytes
                 max_marks = 0

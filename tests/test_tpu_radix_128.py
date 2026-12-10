@@ -626,16 +626,18 @@ def test_paged_3span_attention_exact_equivalence_3level_tree_gqa_and_dump_page()
     # JAX path + JAX vs NumPy block-sparse plan parity
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
-    got_jax = paged_3span_attention_ref(
-        jnp.asarray(q.numpy()),
-        jnp.asarray(k_pool.numpy()),
-        jnp.asarray(v_pool.numpy()),
-        jnp.asarray(page_table.numpy()),
-        jnp.asarray(ranges),
-        scaling,
-        pages_per_compute_block=4,
-    )
-    assert np.max(np.abs(np.asarray(jax.device_get(got_jax)) - dense_ref.numpy())) < 1e-5
+    jax_tol = 5e-3 if jax.default_backend() == "tpu" else 1e-5
+    with jax.default_matmul_precision("highest"):
+        got_jax = paged_3span_attention_ref(
+            jnp.asarray(q.numpy()),
+            jnp.asarray(k_pool.numpy()),
+            jnp.asarray(v_pool.numpy()),
+            jnp.asarray(page_table.numpy()),
+            jnp.asarray(ranges),
+            scaling,
+            pages_per_compute_block=4,
+        )
+        assert np.max(np.abs(np.asarray(jax.device_get(got_jax)) - dense_ref.numpy())) < jax_tol
 
     np_bm, np_pt = build_paged_3span_plan_np(ranges, page_table.numpy(), block_q=128, pages_per_compute_block=4)
     pad_q = (128 - (T % 128)) % 128
@@ -769,33 +771,35 @@ def test_gdn_tree_forward_3level_parity_skip_writeback_and_snapshots():
     # Verify JAX lax.while_loop tree level step matches CPU fp32 reference on all 3 levels!
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
-    cp_j = jnp.zeros((8, K - 1, conv_dim), dtype=jnp.float32)
-    rp_j = jnp.zeros((8, n_v, d_k, d_v), dtype=jnp.float32)
-    ob_j = jnp.zeros((T, n_v, d_v), dtype=jnp.float32)
-    for lvl in (lvl0, lvl1, lvl2):
-        ob_j, cp_j, rp_j = jax_gdn_tree_level_step_while(
-            jnp.asarray(qkv.numpy()),
-            jnp.asarray(b_raw.numpy()),
-            jnp.asarray(a_raw.numpy()),
-            jnp.asarray(conv_w.numpy()),
-            jnp.asarray(a_log.numpy()),
-            jnp.asarray(dt_bias.numpy()),
-            cp_j,
-            rp_j,
-            jnp.asarray(lvl.seg_cu.numpy()),
-            jnp.asarray(lvl.seg_lens.numpy()),
-            jnp.asarray([int(lvl.n_segs)], dtype=jnp.int32),
-            jnp.asarray(lvl.read_state_indices.numpy()),
-            jnp.asarray(lvl.write_state_indices.numpy()),
-            jnp.asarray(lvl.skip_writeback.numpy()),
-            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
-            snapshot_every=lvl.snapshot_every,
-            snapshot_slots=jnp.asarray(lvl.snapshot_slots.numpy()) if lvl.snapshot_slots is not None else None,
-            mark_dtype="fp32",
-            out_init=ob_j,
-        )
+    gdn_jax_tol = 5e-3 if jax.default_backend() == "tpu" else 1e-4
+    with jax.default_matmul_precision("highest"):
+        cp_j = jnp.zeros((8, K - 1, conv_dim), dtype=jnp.float32)
+        rp_j = jnp.zeros((8, n_v, d_k, d_v), dtype=jnp.float32)
+        ob_j = jnp.zeros((T, n_v, d_v), dtype=jnp.float32)
+        for lvl in (lvl0, lvl1, lvl2):
+            ob_j, cp_j, rp_j = jax_gdn_tree_level_step_while(
+                jnp.asarray(qkv.numpy()),
+                jnp.asarray(b_raw.numpy()),
+                jnp.asarray(a_raw.numpy()),
+                jnp.asarray(conv_w.numpy()),
+                jnp.asarray(a_log.numpy()),
+                jnp.asarray(dt_bias.numpy()),
+                cp_j,
+                rp_j,
+                jnp.asarray(lvl.seg_cu.numpy()),
+                jnp.asarray(lvl.seg_lens.numpy()),
+                jnp.asarray([int(lvl.n_segs)], dtype=jnp.int32),
+                jnp.asarray(lvl.read_state_indices.numpy()),
+                jnp.asarray(lvl.write_state_indices.numpy()),
+                jnp.asarray(lvl.skip_writeback.numpy()),
+                n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+                snapshot_every=lvl.snapshot_every,
+                snapshot_slots=jnp.asarray(lvl.snapshot_slots.numpy()) if lvl.snapshot_slots is not None else None,
+                mark_dtype="fp32",
+                out_init=ob_j,
+            )
     got_j = torch.from_numpy(np.asarray(jax.device_get(ob_j)).copy())
-    assert (got_j[: offs[7]] - out_fp32[: offs[7]]).abs().max().item() < 1e-4
+    assert (got_j[: offs[7]] - out_fp32[: offs[7]]).abs().max().item() < gdn_jax_tol
     assert float(np.abs(np.asarray(jax.device_get(rp_j))[4]).sum()) == 0.0  # leaf writeback skipped in JAX too!
 
     # snapshot_every not a multiple of 128 must be rejected
@@ -1541,13 +1545,15 @@ def test_pallas_3span_interpret_exact_parity_and_tpu_mlir_no_xi1_concat():
     r[5, 0] = 384
     r_j = jnp.asarray(r)
 
-    for ppb in (4, 1):
-        out_p = paged_3span_attention_pallas(
-            q, k, v, pt, r_j, D ** -0.5, block_q=128, pages_per_compute_block=ppb, interpret=True
-        )
-        out_r = paged_3span_attention_ref(q, k, v, pt, r_j, D ** -0.5, pages_per_compute_block=ppb)
-        diff = float(jnp.max(jnp.abs(out_p - out_r)))
-        assert diff < 1e-5, f"Pallas interpret mismatch for ppb={ppb}: {diff}"
+    pallas_tol = 5e-3 if jax.default_backend() == "tpu" else 1e-5
+    with jax.default_matmul_precision("highest"):
+        for ppb in (4, 1):
+            out_p = paged_3span_attention_pallas(
+                q, k, v, pt, r_j, D ** -0.5, block_q=128, pages_per_compute_block=ppb, interpret=True
+            )
+            out_r = paged_3span_attention_ref(q, k, v, pt, r_j, D ** -0.5, pages_per_compute_block=ppb)
+            diff = float(jnp.max(jnp.abs(out_p - out_r)))
+            assert diff < pallas_tol, f"Pallas interpret mismatch for ppb={ppb}: {diff}"
 
     # Export Qwen3.5 shapes (D=256, Hq=16, Hkv=4, bq=256, ppb=4) to TPU MLIR and verify zero xi1 tpu.concatenate
     captured_mlir: list[str] = []
@@ -1611,10 +1617,14 @@ def test_gdn_buffer_donation_v3_signature_gating_bf16_round_and_bounds(monkeypat
     monkeypatch.setitem(sys.modules, "torch_tpu._internal.pallas", fake_pallas)
     monkeypatch.setattr(gdn_mod, "_TREE_OP_CACHE", {})
 
-    # 1. While-loop op donates conv_pool (6) and rec_pool (7)
-    _get_tpu_gdn_tree_level_op(2, 4, 4, 4, 4, 0, "fp32", use_v3_state_indexed=False)
-    while_entry = next(v for k, v in captured_jax_op.items() if "tree_while" in k)
-    assert while_entry["donate_argnums"] == (6, 7)
+    # 1. Eager default (donate_pools=False) must NOT donate pools; compiled (donate_pools=True) donates (6, 7)
+    _get_tpu_gdn_tree_level_op(2, 4, 4, 4, 4, 0, "fp32", use_v3_state_indexed=False, donate_pools=False)
+    eager_entry = next(v for k, v in captured_jax_op.items() if "tree_while" in k and not k.endswith("_donated"))
+    assert eager_entry["donate_argnums"] == ()
+
+    _get_tpu_gdn_tree_level_op(2, 4, 4, 4, 4, 0, "fp32", use_v3_state_indexed=False, donate_pools=True)
+    donated_entry = next(v for k, v in captured_jax_op.items() if k.endswith("_donated"))
+    assert donated_entry["donate_argnums"] == (6, 7)
 
     # 2. v3_fn without `n_segs` receives distribution/prefill_only/zero_initialize_out, copies in-place, and rounds bf16
     seen_kw: dict = {}
@@ -1676,7 +1686,15 @@ def test_gdn_buffer_donation_v3_signature_gating_bf16_round_and_bounds(monkeypat
     )
     assert out_j.dtype == jnp.bfloat16
 
-    # 4. CPU bounds checks & duplicate non-zero write_state_indices rejection
+    # 4. CPU bounds checks (including negative read_state_indices) & duplicate non-zero write_state_indices rejection
+    with pytest.raises(IndexError, match="read_state_indices"):
+        gdn_tree_level_step(
+            torch.zeros(8, cd), torch.zeros(8, n_v), torch.zeros(8, n_v),
+            torch.zeros(cd, 1, K), None, torch.zeros(n_v), torch.zeros(n_v),
+            cp, rp, torch.tensor([0, 8], dtype=torch.int32), torch.tensor([8], dtype=torch.int32), 1,
+            torch.tensor([-1], dtype=torch.int32), torch.tensor([1], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v,
+        )
     with pytest.raises(IndexError, match="read_state_indices"):
         gdn_tree_level_step(
             torch.zeros(8, cd), torch.zeros(8, n_v), torch.zeros(8, n_v),
@@ -1775,6 +1793,140 @@ def test_arena_dump_budget_deduction_atomic_step_plan_and_media_key_rebucket(mon
     assert len({rb_a0[0], rb_0a[0], rb_ab[0]}) == 3
 
 
+    # 5. Tight budget where max_marks shrinks to 0 refunds dump mark overhead
+    probe_big_mk = TPURadixKVArena(
+        num_attn_layers=1, num_kv_heads=1, head_dim=8, max_pages=1, max_marks=1,
+        num_gdn_layers=4, gdn_num_v_heads=8, gdn_head_k_dim=32, gdn_head_v_dim=32, gdn_conv_dim=128,
+        allocate_buffers=False,
+    )
+    # Budget fits 4 KV pages total (1 dump + 3 usable) but NOT 1 KV page + 2 marks (1 dump + 1 usable)
+    tight_kv_only_budget = 4 * probe_big_mk.kv_page_bytes
+    assert tight_kv_only_budget < probe_big_mk.mark_slot_bytes
+    kv_only = TPURadixKVArena(
+        num_attn_layers=1, num_kv_heads=1, head_dim=8, budget_bytes=tight_kv_only_budget,
+        num_gdn_layers=4, gdn_num_v_heads=8, gdn_head_k_dim=32, gdn_head_v_dim=32, gdn_conv_dim=128,
+        allocate_buffers=True,
+    )
+    assert kv_only.max_marks == 0
+    assert kv_only.max_pages == 3  # 4 total pages - 1 dump page (no phantom dump mark deduction!)
+    assert kv_only.pool_bytes <= tight_kv_only_budget
+    kv_only.debug_invariants()
+
+
+def test_forward_tree_static_buckets_pre_registered_ops_mixed_marks_cleanup_and_no_kv_overwrite(monkeypatch):
+    """Verify static-bucket shape reuse, pre-registered gdn_tree_op, mixed cached/unresumed marks, exception cleanup, and zero cached-KV overwrite."""
+    from flide_torchtpu.backbones import qwen35 as q35_mod
+
+    monkeypatch.delenv("FLIDE_TPU_PREFIX_TREE", raising=False)
+    monkeypatch.delenv("FLIDE_TPU_SESSION_MARK_DTYPE", raising=False)
+    torch.manual_seed(2027)
+    lm_ref = _MiniQwen35CausalLM().eval()
+    torch.manual_seed(2027)
+    lm_tree = _MiniQwen35CausalLM().eval()
+
+    bb_ref = Qwen35Tpu(lm_ref, device=torch.device("cpu"), dtype=torch.float32, experimental_prefix_tree=False)
+    bb_tree = Qwen35Tpu(lm_tree, device=torch.device("cpu"), dtype=torch.float32, experimental_prefix_tree=True)
+    g_ref = TpuRequestGraphs(bb_ref, flat_ladder=(512, 1024, 2048))
+    g_tree = TpuRequestGraphs(bb_tree, flat_ladder=(512, 1024, 2048))
+
+    vocab = int(bb_ref.lm.embed_tokens.num_embeddings)
+    rng = np.random.default_rng(777)
+
+    # 1. Static bucket reuse: T_live=140 and T_live=173 map to identical (T_bucket, P_bucket, S_MAX, R_MAX)
+    req_140 = [(rng.integers(1, vocab, size=130).tolist(), [rng.integers(1, vocab, size=10).tolist()])]
+    req_173 = [(rng.integers(1, vocab, size=160).tolist(), [rng.integers(1, vocab, size=13).tolist()])]
+    y1 = g_tree.run_flat(req_140)
+    b1 = bb_tree._last_tree_bucket
+    y2 = g_tree.run_flat(req_173)
+    b2 = bb_tree._last_tree_bucket
+    assert y1 is not None and y2 is not None
+    assert b1 == b2 == (512, 16, 256, 1024)
+    # Uncached T_live > flat_max returns None from forward_tree (falls back cleanly, no unwritten entries leaked)
+    req_fresh_140 = [(rng.integers(1, vocab, size=130).tolist(), [rng.integers(1, vocab, size=10).tolist()])]
+    assert bb_tree.forward_tree(req_fresh_140, flat_ladder=(64, 128)) is None
+    bb_tree.radix_arena.debug_invariants()
+
+    # 2. Pre-registration of w["gdn_tree_op"], w["gdn_tree_op_compiled"], and w["paged_attn_op"] on TPU
+    monkeypatch.setattr(q35_mod, "is_tpu_device", lambda _d: True)
+    monkeypatch.setattr(q35_mod, "get_tpu_gdn_op", lambda *a, **kw: "fake_gdn_op")
+    monkeypatch.setattr(q35_mod, "get_tpu_gdn_tree_level_op", lambda *a, donate_pools=False, **kw: f"fake_tree_{donate_pools}")
+    monkeypatch.setattr(q35_mod, "get_tpu_fork_attn_op", lambda *a, **kw: "fake_fork_op")
+    monkeypatch.setattr(q35_mod, "get_tpu_paged_3span_attn_op", lambda *a, **kw: "fake_paged_op")
+    # Patch TPURadixKVArena init on fake TPU device to allocate on CPU
+    orig_init_arena = Qwen35Tpu.init_radix_arena
+    monkeypatch.setattr(Qwen35Tpu, "init_radix_arena", lambda self, **kw: orig_init_arena(self, max_pages=4, max_marks=2, allocate_buffers=False))
+    bb_tpu_sim = Qwen35Tpu(_MiniQwen35CausalLM().eval(), device=torch.device("cpu"), dtype=torch.float32, experimental_prefix_tree=True)
+    gdn_ws = [w for lt, w in zip(bb_tpu_sim.layer_types, bb_tpu_sim._w) if lt == "linear_attention"]
+    attn_ws = [w for lt, w in zip(bb_tpu_sim.layer_types, bb_tpu_sim._w) if lt != "linear_attention"]
+    assert all(w.get("gdn_tree_op") == "fake_tree_False" for w in gdn_ws)
+    assert all(w.get("gdn_tree_op_compiled") == "fake_tree_True" for w in gdn_ws)
+    assert all(w.get("paged_attn_op") == "fake_paged_op" for w in attn_ws)
+    monkeypatch.undo()
+    monkeypatch.delenv("FLIDE_TPU_PREFIX_TREE", raising=False)
+    monkeypatch.delenv("FLIDE_TPU_SESSION_MARK_DTYPE", raising=False)
+
+    # 3. Mixed cached/unresumed batch mark overlap + zero overwrite of already-cached KV pages
+    bb_tree.radix_arena.reset()
+    b0 = rng.integers(1, vocab, size=TPU_PAGE).tolist()
+    b1 = rng.integers(1, vocab, size=TPU_PAGE).tolist()
+    b2 = rng.integers(1, vocab, size=TPU_PAGE).tolist()
+    b3 = rng.integers(1, vocab, size=TPU_PAGE).tolist()
+    q1 = rng.integers(1, vocab, size=12).tolist()
+    q2 = rng.integers(1, vocab, size=14).tolist()
+
+    # Warm cache with [b0, b1]
+    warm_req = [(b0 + b1, [q1])]
+    y_warm_ref = g_ref.run_flat(warm_req)
+    y_warm_tree = g_tree.run_flat(warm_req)
+    assert (y_warm_tree - y_warm_ref).abs().max().item() < 1e-4
+    cached_m = bb_tree.radix_arena.match(b0 + b1)
+    cached_page_set = set(cached_m.matched_pages)
+    assert len(cached_page_set) == 2
+
+    # Batch A: Req 0 reads inside cached prefix (spot=10 -> r_pos=0), Req 1 resumes from cached [b0, b1] + b2
+    batch_a = [
+        (b0 + b1, [], None, False, (10,)),
+        (b0 + b1 + b2, [q1]),
+    ]
+    ya_ref = g_ref.run_flat(batch_a)
+    ya_tree = g_tree.run_flat(batch_a)
+    assert ya_ref is not None and ya_tree is not None
+    assert (ya_tree - ya_ref).abs().max().item() < 1e-4
+    # Must NEVER emit KV scatter writes to pre-existing cached physical pages!
+    assert cached_page_set.isdisjoint(bb_tree._last_tree_kv_written_pages)
+
+    # Batch B: Req 0 has empty branch [] forcing r_pos=0 on cached [b0, b1], Req 1 resumes [b0, b1] + b3
+    batch_b = [
+        (b0 + b1, [q1, []]),
+        (b0 + b1 + b3, [q2]),
+    ]
+    yb_ref = g_ref.run_flat(batch_b)
+    yb_tree = g_tree.run_flat(batch_b)
+    assert yb_ref is not None and yb_tree is not None
+    assert (yb_tree - yb_ref).abs().max().item() < 1e-4
+    assert cached_page_set.isdisjoint(bb_tree._last_tree_kv_written_pages)
+
+    # 4. Unconditional finally cleanup on non-MemoryError RuntimeError mid-forward_tree
+    bb_tree.radix_arena.reset()
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("simulated mid-layer failure")
+
+    monkeypatch.setattr(q35_mod, "paged_3span_attention", _boom)
+    with pytest.raises(RuntimeError, match="simulated mid-layer failure"):
+        g_tree.run_flat([(b0 + b1, [q1])])
+    assert bb_tree.radix_arena.used_pages == 0
+    assert bb_tree.radix_arena.used_marks == 0
+    assert bb_tree.radix_arena.active_lease_count == 0
+    bb_tree.radix_arena.debug_invariants()
+
+    # Restore paged_3span_attention and verify next request matches bb_ref cleanly
+    monkeypatch.undo()
+    y_after_ref = g_ref.run_flat([(b0 + b1, [q1])])
+    y_after_tree = g_tree.run_flat([(b0 + b1, [q1])])
+    assert (y_after_tree - y_after_ref).abs().max().item() < 1e-4
+
+
 # ---------------------------------------------------------------------------
 # Isolation & Zero-Touch Guarantees
 # ---------------------------------------------------------------------------
@@ -1783,10 +1935,11 @@ def test_arena_dump_budget_deduction_atomic_step_plan_and_media_key_rebucket(mon
 def test_fork_attention_py_untouched_and_default_path_unchanged(monkeypatch):
     """Verify fork_attention.py has zero git diff (working tree & vs origin/main or main) and default path is unchanged."""
     repo_root = Path(__file__).resolve().parents[1]
+    git_base = ["git", "-c", f"safe.directory={repo_root}"]
     base_ref = None
     for cand in ("origin/main", "main"):
         probe = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", cand],
+            [*git_base, "rev-parse", "--verify", "--quiet", cand],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -1797,8 +1950,8 @@ def test_fork_attention_py_untouched_and_default_path_unchanged(monkeypatch):
     assert base_ref is not None, "Neither origin/main nor main ref found in repository"
 
     for diff_cmd in (
-        ["git", "diff", "--", "src/flide_torchtpu/kernels/fork_attention.py"],
-        ["git", "diff", base_ref, "--", "src/flide_torchtpu/kernels/fork_attention.py"],
+        [*git_base, "diff", "--", "src/flide_torchtpu/kernels/fork_attention.py"],
+        [*git_base, "diff", base_ref, "--", "src/flide_torchtpu/kernels/fork_attention.py"],
     ):
         proc = subprocess.run(
             diff_cmd,

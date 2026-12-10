@@ -986,8 +986,10 @@ def _get_tpu_gdn_tree_level_op(
     snapshot_every: int,
     mark_dtype: str,
     use_v3_state_indexed: bool,
+    *,
+    donate_pools: bool = False,
 ) -> Callable:
-    key = (n_kq, n_v, d_k, d_v, kernel_size, snapshot_every, mark_dtype, use_v3_state_indexed)
+    key = (n_kq, n_v, d_k, d_v, kernel_size, snapshot_every, mark_dtype, use_v3_state_indexed, bool(donate_pools))
     if key in _TREE_OP_CACHE:
         return _TREE_OP_CACHE[key]
     with _TREE_OP_LOCK:
@@ -1116,11 +1118,15 @@ def _get_tpu_gdn_tree_level_op(
             jax_op_params = inspect.signature(pallas.jax_op).parameters
         except (TypeError, ValueError):
             jax_op_params = {}
-        if "donate_argnums" in jax_op_params:
-            # Arg indices 6 (conv_pool) and 7 (rec_pool); skip donation into lax.cond for already-jitted v3 kernels
+        if donate_pools and "donate_argnums" in jax_op_params:
+            # Arg indices 6 (conv_pool) and 7 (rec_pool).
+            # Only donate inside compiled graphs (never on eager calls where .copy_() reads the pool back),
+            # and skip donation into lax.cond for already-jitted v3 kernels.
             is_jitted_v3 = fn is not None and (hasattr(fn, "lower") or hasattr(fn, "_fun"))
             if not is_jitted_v3:
                 jax_op_kw["donate_argnums"] = (6, 7)
+        if donate_pools:
+            op_name = f"{op_name}_donated"
         op = pallas.jax_op(op_name, core_fn, **jax_op_kw)
 
         def _fake(qkv, b, a, conv_weight, a_log, dt_bias, conv_pool, rec_pool, *rest):
@@ -1134,6 +1140,30 @@ def _get_tpu_gdn_tree_level_op(
         op.register_fake(_fake)
         _TREE_OP_CACHE[key] = op
         return op
+
+
+def get_tpu_gdn_tree_level_op(
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    *,
+    snapshot_every: int = 0,
+    mark_dtype: str = "fp32",
+    use_v3_state_indexed: bool | None = None,
+    donate_pools: bool = False,
+) -> Callable:
+    """Register and cache a TPU `pallas.jax_op` for tree-level GDN (`donate_pools=True` for compiled graphs only)."""
+    snap_every, md, _ = _validate_tree_level_args(snapshot_every, mark_dtype)
+    use_v3 = (
+        bool(use_v3_state_indexed)
+        if use_v3_state_indexed is not None
+        else (has_vllm_torchtpu_gdn_state_indexed() and snap_every == 0)
+    )
+    return _get_tpu_gdn_tree_level_op(
+        n_kq, n_v, d_k, d_v, kernel_size, snap_every, md, use_v3, donate_pools=donate_pools
+    )
 
 
 def gdn_tree_level_step(
@@ -1162,6 +1192,7 @@ def gdn_tree_level_step(
     mark_dtype: str = "fp32",
     out: torch.Tensor | None = None,
     v3_fn: Callable | None = None,
+    tpu_op: Callable | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run one tree level of GDN with read-only parent slot indexing, leaf `skip_writeback`, and mid-loop snapshots.
 
@@ -1239,10 +1270,14 @@ def gdn_tree_level_step(
     if is_tpu_device(qkv.device):
         if conv_bias is not None:
             raise ValueError("TPU tree GDN kernels do not support non-None conv_bias")
-        use_v3 = has_vllm_torchtpu_gdn_state_indexed() and snap_every == 0
-        op = _get_tpu_gdn_tree_level_op(
-            n_kq, n_v, d_k, d_v, int(conv_weight.shape[-1]), snap_every, md, use_v3
-        )
+        is_compiling = bool(getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)())
+        op = tpu_op
+        if op is None:
+            use_v3 = has_vllm_torchtpu_gdn_state_indexed() and snap_every == 0
+            op = _get_tpu_gdn_tree_level_op(
+                n_kq, n_v, d_k, d_v, int(conv_weight.shape[-1]), snap_every, md, use_v3,
+                donate_pools=is_compiling,
+            )
         n_segs_t = (
             n_segs.to(device=qkv.device, dtype=torch.int32).reshape(1)
             if isinstance(n_segs, torch.Tensor)
@@ -1296,6 +1331,7 @@ def gdn_tree_forward(
     rec_pool: torch.Tensor | None = None,
     mark_dtype: str = "fp32",
     v3_fn: Callable | None = None,
+    tpu_op: Callable | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Execute a multi-level prefix tree (e.g. L0 root -> L1 docs -> L2 leaf branches) over shared state pools.
 
@@ -1342,5 +1378,6 @@ def gdn_tree_forward(
             mark_dtype=md,
             out=out_buf,
             v3_fn=v3_fn,
+            tpu_op=tpu_op,
         )
     return out_buf, conv_pool, rec_pool
