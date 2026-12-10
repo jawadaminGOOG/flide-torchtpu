@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """TPU 128-token Patricia Radix KV + GDN Mark Arena (`TPURadixKVArena`).
 
 Opt-in experimental prefix-tree cache designed for TorchTPU:
@@ -56,10 +57,11 @@ def resolve_session_mark_dtype(
     mark_dtype: str | None = None,
     *,
     batch_invariant: bool = False,
+    experimental_prefix_tree: bool = True,
 ) -> str:
     """Validate and resolve GDN session mark dtype (`'fp32'` or `'bf16'`).
 
-    Auto-refuses `'bf16'` when `batch_invariant=True`.
+    Auto-refuses `'bf16'` when `batch_invariant=True` or when `experimental_prefix_tree=False`.
     """
     raw = mark_dtype if mark_dtype is not None else os.environ.get("FLIDE_TPU_SESSION_MARK_DTYPE", "fp32")
     resolved = str(raw).strip().lower()
@@ -69,6 +71,11 @@ def resolve_session_mark_dtype(
         raise ValueError(
             "session mark dtype 'bf16' is refused when --batch-invariant / batch_invariant=True; use 'fp32'"
         )
+    if resolved == "bf16" and not experimental_prefix_tree:
+        raise ValueError(
+            "session mark dtype 'bf16' is refused when --experimental-prefix-tree is off; "
+            "enable --experimental-prefix-tree or FLIDE_TPU_PREFIX_TREE=1"
+        )
     return resolved
 
 
@@ -77,15 +84,49 @@ def _mark_dtype_to_torch(mark_dtype: str) -> torch.dtype:
 
 
 def _encode_media_key(key: Any) -> bytes | None:
-    if key is None:
+    if key is None or key == "" or key == b"":
         return None
     if isinstance(key, bytes):
         return key
     if isinstance(key, bytearray):
-        return bytes(key)
+        return bytes(key) if len(key) > 0 else None
     if isinstance(key, str):
         return key.encode("utf-8")
     return repr(key).encode("utf-8")
+
+
+def rebucket_media_keys_64_to_128(
+    media_keys_64: Sequence[Any] | dict[int, Any] | np.ndarray | None,
+    n_pages_128: int,
+) -> tuple[bytes | None, ...]:
+    """Re-bucket Flide's 64-token-page `media_keys` (2-to-1) into `TPU_PAGE=128` block media salts."""
+    if n_pages_128 <= 0:
+        return ()
+    if media_keys_64 is None:
+        return (None,) * n_pages_128
+    if isinstance(media_keys_64, dict):
+        get_key = lambda idx: _encode_media_key(media_keys_64.get(idx))
+    else:
+        seq = media_keys_64.tolist() if isinstance(media_keys_64, np.ndarray) else list(media_keys_64)
+        get_key = lambda idx: _encode_media_key(seq[idx]) if idx < len(seq) else None
+
+    out: list[bytes | None] = []
+    for p in range(n_pages_128):
+        k0 = get_key(2 * p)
+        k1 = get_key(2 * p + 1)
+        if k0 is None and k1 is None:
+            out.append(None)
+        else:
+            h = hashlib.blake2b(digest_size=16)
+            for k in (k0, k1):
+                if k is None:
+                    h.update(b"\x00")
+                else:
+                    h.update(b"\x01")
+                    h.update(struct.pack("!I", len(k)))
+                    h.update(k)
+            out.append(h.digest())
+    return tuple(out)
 
 
 def _normalize_block_media_keys(
@@ -370,32 +411,40 @@ class TPURadixKVArena:
             self.mark_slot_bytes = 0
 
         # Resolve max_pages, max_marks, and unified budget_bytes
+        dump_bytes = 0
+        if allocate_buffers and max_pages is None and budget_bytes is not None:
+            # Index 0 is eagerly reserved as dump page (and dump mark when GDN marks are enabled)
+            has_gdn_marks = self.num_gdn_layers > 0 and self.mark_slot_bytes > 0 and (max_marks is None or max_marks > 0)
+            dump_bytes = self.kv_page_bytes + (self.mark_slot_bytes if has_gdn_marks else 0)
+
         if max_pages is None:
             if budget_bytes is None:
                 raise ValueError("Must specify at least one of `max_pages` or `budget_bytes`")
-            if budget_bytes < self.kv_page_bytes:
+            usable_budget = int(budget_bytes) - dump_bytes
+            if usable_budget < self.kv_page_bytes:
                 raise ValueError(
-                    f"budget_bytes ({budget_bytes}) is smaller than one KV page ({self.kv_page_bytes})"
+                    f"budget_bytes ({budget_bytes}) is smaller than one KV page ({self.kv_page_bytes}) "
+                    f"plus dump slot overhead ({dump_bytes})"
                 )
             if self.num_gdn_layers > 0 and self.mark_slot_bytes > 0:
                 if max_marks is not None:
-                    rem = budget_bytes - max_marks * self.mark_slot_bytes
+                    rem = usable_budget - max_marks * self.mark_slot_bytes
                     if rem < self.kv_page_bytes:
                         raise ValueError("budget_bytes too small for requested max_marks plus >=1 KV page")
                     max_pages = rem // self.kv_page_bytes
                 else:
                     # Unified budget sizing: 1 mark per `mark_stride_pages` pages
                     bundle_bytes = mark_stride_pages * self.kv_page_bytes + self.mark_slot_bytes
-                    bundles = max(1, budget_bytes // bundle_bytes)
-                    max_marks = min(bundles, budget_bytes // max(self.mark_slot_bytes, 1))
-                    rem = budget_bytes - max_marks * self.mark_slot_bytes
+                    bundles = max(1, usable_budget // bundle_bytes)
+                    max_marks = min(bundles, usable_budget // max(self.mark_slot_bytes, 1))
+                    rem = usable_budget - max_marks * self.mark_slot_bytes
                     max_pages = max(1, rem // self.kv_page_bytes)
-                    # Guarantee static capacities never exceed budget_bytes when both are allocated
-                    while max_pages * self.kv_page_bytes + max_marks * self.mark_slot_bytes > budget_bytes and max_marks > 0:
+                    # Guarantee static capacities never exceed usable_budget when both are allocated
+                    while max_pages * self.kv_page_bytes + max_marks * self.mark_slot_bytes > usable_budget and max_marks > 0:
                         max_marks -= 1
-                        max_pages = (budget_bytes - max_marks * self.mark_slot_bytes) // self.kv_page_bytes
+                        max_pages = (usable_budget - max_marks * self.mark_slot_bytes) // self.kv_page_bytes
             else:
-                max_pages = budget_bytes // self.kv_page_bytes
+                max_pages = usable_budget // self.kv_page_bytes
                 max_marks = 0
         else:
             if max_pages < 1:
@@ -418,6 +467,8 @@ class TPURadixKVArena:
         self.max_marks: int = int(max_marks)
         if budget_bytes is None:
             self.budget_bytes: int = self.max_pages * self.kv_page_bytes + self.max_marks * self.mark_slot_bytes
+        elif dump_bytes > 0:
+            self.budget_bytes = int(budget_bytes) - dump_bytes
         else:
             if budget_bytes < self.kv_page_bytes:
                 raise ValueError(
@@ -542,6 +593,14 @@ class TPURadixKVArena:
     @property
     def used_bytes(self) -> int:
         return self.used_pages * self.kv_page_bytes + self.used_marks * self.mark_slot_bytes
+
+    @property
+    def pool_bytes(self) -> int:
+        """Total physical bytes allocated across static KV and GDN pools (including dump slots)."""
+        total = 0
+        for t in (*self.k_pools, *self.v_pools, *self.conv_pools, *self.rec_pools):
+            total += int(t.numel()) * int(t.element_size())
+        return total
 
     @property
     def active_lease_count(self) -> int:
@@ -746,6 +805,38 @@ class TPURadixKVArena:
             self._pending_mark_ops.append(ms)
             out.append(ms)
         return out
+
+    def alloc_transient_pages(self, count: int, *, protected_nids: set[int] | None = None) -> list[int]:
+        """Borrow `count` non-trie transient pages for one live forward step (must call `free_transient_pages`)."""
+        if count <= 0:
+            return []
+        self._ensure_capacity(count, 0, protected_nids=protected_nids)
+        return self._alloc_pages(count)
+
+    def free_transient_pages(self, pages: Sequence[int]) -> None:
+        """Return transient pages borrowed via `alloc_transient_pages` back to the free list."""
+        for pid in pages:
+            p = int(pid)
+            if p != DUMP_PAGE_IDX and p in self._allocated_pages:
+                self._allocated_pages.remove(p)
+                self._free_pages.append(p)
+                self._pending_page_ops.append(-p)
+
+    def alloc_transient_marks(self, count: int, *, protected_nids: set[int] | None = None) -> list[int]:
+        """Borrow `count` non-trie transient GDN mark slots for one live forward step."""
+        if count <= 0:
+            return []
+        self._ensure_capacity(0, count, protected_nids=protected_nids)
+        return self._alloc_marks(count)
+
+    def free_transient_marks(self, marks: Sequence[int]) -> None:
+        """Return transient GDN mark slots borrowed via `alloc_transient_marks` back to the free list."""
+        for ms in marks:
+            m = int(ms)
+            if m != DUMP_MARK_IDX and m in self._allocated_marks:
+                self._allocated_marks.remove(m)
+                self._free_marks.append(m)
+                self._pending_mark_ops.append(-m)
 
     # ---- Patricia traversal & split -------------------------------------------
 
@@ -1270,37 +1361,54 @@ class TPURadixKVArena:
         self._validate_slot_ops(plan.page_ops, self.max_pages, "page_ops")
         self._validate_slot_ops(plan.mark_ops, self.max_marks, "mark_ops")
 
-        if plan.generation > self.generation:
-            self.generation = plan.generation
-            self._init_runtime_state()
+        # Stage all mutations on shallow copies so `apply_step_plan` is strictly atomic
+        reset_gen = plan.generation > self.generation
+        if reset_gen:
+            staged_free_p: deque[int] = deque(range(1, self.max_pages + 1))
+            staged_alloc_p: set[int] = set()
+            staged_free_m: deque[int] = deque(range(1, self.max_marks + 1))
+            staged_alloc_m: set[int] = set()
+        else:
+            staged_free_p = deque(self._free_pages)
+            staged_alloc_p = set(self._allocated_pages)
+            staged_free_m = deque(self._free_marks)
+            staged_alloc_m = set(self._allocated_marks)
 
         # Synchronize slot ownership with Rank 0 via exact chronological op-log when present
         if plan.page_ops.size > 0:
-            self._apply_slot_ops(plan.page_ops, self._free_pages, self._allocated_pages, "page")
+            self._apply_slot_ops(plan.page_ops, staged_free_p, staged_alloc_p, "page")
         else:
             for pid in plan.evicted_pages.tolist():
-                if pid != DUMP_PAGE_IDX and pid in self._allocated_pages:
-                    self._allocated_pages.remove(pid)
-                    self._free_pages.append(pid)
+                if pid != DUMP_PAGE_IDX and pid in staged_alloc_p:
+                    staged_alloc_p.remove(pid)
+                    staged_free_p.append(pid)
             if plan.write_pages.size > 0:
                 to_reserve_p = {int(p) for p in plan.write_pages.tolist() if p != DUMP_PAGE_IDX}
                 if to_reserve_p:
-                    self._free_pages = deque(p for p in self._free_pages if p not in to_reserve_p)
-                    self._allocated_pages.update(to_reserve_p)
+                    staged_free_p = deque(p for p in staged_free_p if p not in to_reserve_p)
+                    staged_alloc_p.update(to_reserve_p)
 
         if plan.mark_ops.size > 0:
-            self._apply_slot_ops(plan.mark_ops, self._free_marks, self._allocated_marks, "mark")
+            self._apply_slot_ops(plan.mark_ops, staged_free_m, staged_alloc_m, "mark")
         else:
             for ms in plan.evicted_marks.tolist():
-                if ms != DUMP_MARK_IDX and ms in self._allocated_marks:
-                    self._allocated_marks.remove(ms)
-                    self._free_marks.append(ms)
+                if ms != DUMP_MARK_IDX and ms in staged_alloc_m:
+                    staged_alloc_m.remove(ms)
+                    staged_free_m.append(ms)
             if plan.mark_slots.size > 0:
                 to_reserve_m = {int(m) for m in plan.mark_slots.tolist() if m != DUMP_MARK_IDX}
                 if to_reserve_m:
-                    self._free_marks = deque(m for m in self._free_marks if m not in to_reserve_m)
-                    self._allocated_marks.update(to_reserve_m)
+                    staged_free_m = deque(m for m in staged_free_m if m not in to_reserve_m)
+                    staged_alloc_m.update(to_reserve_m)
 
+        # Commit atomically only after both page and mark operations succeed
+        if reset_gen:
+            self.generation = plan.generation
+            self._init_runtime_state()
+        self._free_pages = staged_free_p
+        self._allocated_pages = staged_alloc_p
+        self._free_marks = staged_free_m
+        self._allocated_marks = staged_alloc_m
         self.step_id = int(plan.step_id)
         return plan.as_arrays()
 

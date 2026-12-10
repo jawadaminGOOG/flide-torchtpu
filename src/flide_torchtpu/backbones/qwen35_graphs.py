@@ -302,12 +302,45 @@ class TpuRequestGraphs:
     def capture_all(self, log_fn=None, max_tokens: int | None = None) -> None:
         self.capture_flat(log_fn=log_fn, max_tokens=max_tokens)
 
+    def capture_tree(self, log_fn=None) -> None:
+        """Initialize the opt-in `TPURadixKVArena` when `--experimental-prefix-tree` is enabled."""
+        if not self.experimental_prefix_tree:
+            return
+        if getattr(self.bb, "radix_arena", None) is None and hasattr(self.bb, "init_radix_arena"):
+            self.bb.init_radix_arena()
+        msg = "initialized TPU experimental prefix-tree radix arena"
+        if log_fn is not None:
+            log_fn(msg)
+        else:
+            log.info(msg)
+
+    def radix_apply_step_plan(self, plan_or_flat: Any):
+        """Forward Rank-0 broadcast `StepPlan` to the underlying backbone's `TPURadixKVArena`."""
+        return self.bb.radix_apply_step_plan(plan_or_flat)
+
+    @torch.inference_mode()
+    def run_tree(self, reqs: list, media: Any = None) -> torch.Tensor | None:
+        """Execute causal text requests through `Qwen35Tpu.forward_tree` when prefix-tree mode is active."""
+        if not self.experimental_prefix_tree:
+            return None
+        if media is not None and not (
+            isinstance(media, (list, tuple)) and all(m is None for m in media)
+        ):
+            return None
+        if not hasattr(self.bb, "forward_tree"):
+            return None
+        return self.bb.forward_tree(reqs)
+
     @torch.inference_mode()
     def run_flat(self, reqs: list, media: Any = None) -> torch.Tensor | None:
         if media is not None and not (
             isinstance(media, (list, tuple)) and all(m is None for m in media)
         ):
             return None
+        if self.experimental_prefix_tree and self.radix_arena is not None:
+            out_tree = self.run_tree(reqs, media=media)
+            if out_tree is not None:
+                return out_tree
         T = self.flat_shape(reqs)
         if T is None:
             return None

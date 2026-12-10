@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """3-Span Paged Mosaic Pallas + Exact Reference Fork Attention for TorchTPU.
 
 Reads KV from static per-layer paged pools of shape `[H_kv, max_pages + 1, 128, D]`
@@ -538,6 +539,7 @@ def paged_3span_attention_pallas(
     *,
     block_q: int = _DEFAULT_BLOCK_Q,
     pages_per_compute_block: int | None = None,
+    interpret: bool = False,
 ):
     """Mosaic Pallas TPU 3-span paged attention kernel using `pltpu.async_copy` gathers into VMEM.
 
@@ -694,24 +696,26 @@ def paged_3span_attention_pallas(
             _gather_kv_pages()
             k_tile = k_vmem[...]
             v_tile = v_vmem[...]
-            lo0_k = lo0_ref[...] if bk_reps == 1 else jnp.concatenate([lo0_ref[...]] * bk_reps, axis=1)
-            hi0_k = hi0_ref[...] if bk_reps == 1 else jnp.concatenate([hi0_ref[...]] * bk_reps, axis=1)
-            lo1_k = lo1_ref[...] if bk_reps == 1 else jnp.concatenate([lo1_ref[...]] * bk_reps, axis=1)
-            hi1_k = hi1_ref[...] if bk_reps == 1 else jnp.concatenate([hi1_ref[...]] * bk_reps, axis=1)
-            lo2_k = lo2_ref[...] if bk_reps == 1 else jnp.concatenate([lo2_ref[...]] * bk_reps, axis=1)
-            hi2_k = hi2_ref[...] if bk_reps == 1 else jnp.concatenate([hi2_ref[...]] * bk_reps, axis=1)
-
             kb = k_step * block_k + lax.broadcasted_iota(jnp.int32, (block_q, block_k), 1)
-            live_parts = [
-                jnp.broadcast_to((pt_ref[k_step, p_idx] > DUMP_PAGE_IDX), (block_q, TPU_PAGE))
+            # Accumulate vis one span at a time to keep live range VREG pressure 3x lower
+            lo_k = lo0_ref[...] if bk_reps == 1 else jnp.concatenate([lo0_ref[...]] * bk_reps, axis=1)
+            hi_k = hi0_ref[...] if bk_reps == 1 else jnp.concatenate([hi0_ref[...]] * bk_reps, axis=1)
+            vis = (kb >= lo_k) & (kb < hi_k)
+            lo_k = lo1_ref[...] if bk_reps == 1 else jnp.concatenate([lo1_ref[...]] * bk_reps, axis=1)
+            hi_k = hi1_ref[...] if bk_reps == 1 else jnp.concatenate([hi1_ref[...]] * bk_reps, axis=1)
+            vis = vis | ((kb >= lo_k) & (kb < hi_k))
+            lo_k = lo2_ref[...] if bk_reps == 1 else jnp.concatenate([lo2_ref[...]] * bk_reps, axis=1)
+            hi_k = hi2_ref[...] if bk_reps == 1 else jnp.concatenate([hi2_ref[...]] * bk_reps, axis=1)
+            vis = vis | ((kb >= lo_k) & (kb < hi_k))
+
+            # Broadcast/concat in int32 (never bool/i1) to avoid Mosaic TPU tpu.concatenate over xi1
+            phys_parts = [
+                jnp.broadcast_to(pt_ref[k_step, p_idx], (block_q, TPU_PAGE))
                 for p_idx in range(ppb)
             ]
-            live_mask = live_parts[0] if ppb == 1 else jnp.concatenate(live_parts, axis=1)
-            vis = (
-                ((kb >= lo0_k) & (kb < hi0_k))
-                | ((kb >= lo1_k) & (kb < hi1_k))
-                | ((kb >= lo2_k) & (kb < hi2_k))
-            ) & (kb < total_kv) & live_mask
+            phys_2d = phys_parts[0] if ppb == 1 else jnp.concatenate(phys_parts, axis=1)
+            live_mask = phys_2d > DUMP_PAGE_IDX
+            vis = vis & (kb < total_kv) & live_mask
             for g_idx in range(groups):
                 _update_group(g_idx, k_tile, v_tile, vis)
 
@@ -762,6 +766,7 @@ def paged_3span_attention_pallas(
             dimension_semantics=("parallel", "parallel", "arbitrary"),
         ),
         out_shape=jax.ShapeDtypeStruct((hkv, groups, tp_q, dp), q.dtype),
+        interpret=interpret,
         name=f"flide_pallas_paged_3span_{hq}_{hkv}_{dp}_{block_q}x{block_k}",
     )(blk_mask, pt_2d, q_g, k_p, v_p, lo0_2d, hi0_2d, lo1_2d, hi1_2d, lo2_2d, hi2_2d)
 

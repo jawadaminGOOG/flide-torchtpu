@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Comprehensive CPU unit tests for Workstreams 2A, 2B, and 2C (TPU 128-token prefix tree)."""
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ from flide_torchtpu.radix_arena import (
     TPURadixKVArena,
     hash_page_block,
     is_prefix_tree_enabled,
+    rebucket_media_keys_64_to_128,
     resolve_session_mark_dtype,
 )
 from tests.test_flat_graphs import _MiniQwen35CausalLM, build_mini_backbone
@@ -401,20 +403,38 @@ def test_opt_in_cli_flags_env_and_batch_invariant_bf16_refusal(monkeypatch):
     assert opts_on["experimental_prefix_tree"] is True
     assert opts_on["session_mark_dtype"] == "bf16"
 
-    args_bad = ap.parse_args(["--model", "dummy", "--session-mark-dtype", "bf16", "--batch-invariant"])
+    args_bad = ap.parse_args(["--model", "dummy", "--experimental-prefix-tree", "--session-mark-dtype", "bf16", "--batch-invariant"])
     with pytest.raises(ValueError, match="refused"):
         resolve_prefix_tree_cli_options(args_bad)
 
-    # main() helper rejects bf16 + --batch-invariant with SystemExit
-    with pytest.raises(SystemExit, match="refused"):
-        _extract_tpu_prefix_tree_flags(["serve", "--model", "m", "--session-mark-dtype", "bf16", "--batch-invariant"])
+    # Reject --session-mark-dtype bf16 when --experimental-prefix-tree is OFF
+    args_no_exp = ap.parse_args(["--model", "dummy", "--session-mark-dtype", "bf16"])
+    with pytest.raises(ValueError, match="--experimental-prefix-tree"):
+        resolve_prefix_tree_cli_options(args_no_exp)
 
-    rem, extracted = _extract_tpu_prefix_tree_flags(
-        ["serve", "--model", "m", "--experimental-prefix-tree", "--session-mark-dtype=fp32", "--batch-invariant"]
+    # main() helper rejects bf16 + --batch-invariant AND bf16 without --experimental-prefix-tree
+    with pytest.raises(SystemExit, match="refused"):
+        _extract_tpu_prefix_tree_flags(
+            ["serve", "--model", "m", "--experimental-prefix-tree", "--session-mark-dtype", "bf16", "--batch-invariant"]
+        )
+    with pytest.raises(SystemExit, match="--experimental-prefix-tree"):
+        _extract_tpu_prefix_tree_flags(["serve", "--model", "m", "--session-mark-dtype", "bf16"])
+
+    # Preserves flags for `serve` when flide supports them; strips when keep_flide_flags=False or non-serve
+    rem_keep, extracted = _extract_tpu_prefix_tree_flags(
+        ["serve", "--model", "m", "--experimental-prefix-tree", "--session-mark-dtype=fp32", "--batch-invariant"],
+        keep_flide_flags=True,
     )
-    assert "--experimental-prefix-tree" not in rem
-    assert "--batch-invariant" in rem
+    assert "--experimental-prefix-tree" in rem_keep
+    assert "--session-mark-dtype=fp32" in rem_keep
+    assert "--batch-invariant" in rem_keep
     assert extracted["experimental_prefix_tree"] is True and extracted["session_mark_dtype"] == "fp32"
+
+    rem_strip, _ = _extract_tpu_prefix_tree_flags(
+        ["run", "--model", "m", "--experimental-prefix-tree", "--session-mark-dtype=fp32", "--batch-invariant"],
+    )
+    assert "--experimental-prefix-tree" not in rem_strip
+    assert "--batch-invariant" in rem_strip
 
     # Backbone wiring: env var FLIDE_TPU_PREFIX_TREE=1 opts in; default OFF keeps radix_arena=None
     bb_off = build_mini_backbone(seed=5)
@@ -1139,31 +1159,70 @@ def test_radix_node_identity_equality_on_collision_bucket_eviction_and_split():
 
 
 def test_batch_invariant_propagation_flide_settings_and_serve_dist(monkeypatch):
-    """flide.settings.batch_invariant=True refuses bf16 in Qwen35Tpu, and _serve_dist forwards batch_invariant to Engine."""
+    """flide.settings propagates batch_invariant/experimental_prefix_tree/session_mark_dtype; _serve_dist wires Engine + RadixBatcher."""
+    import flide
     import flide.settings as flide_settings
     from flide_torchtpu import cli as cli_mod
 
     monkeypatch.setattr(flide_settings, "batch_invariant", True)
+    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", True)
     monkeypatch.setenv("FLIDE_TPU_SESSION_MARK_DTYPE", "bf16")
     with pytest.raises(ValueError, match="refused"):
         Qwen35Tpu(_MiniQwen35CausalLM().eval(), device=torch.device("cpu"), dtype=torch.float32)
 
-    # Also verify _serve_dist passes batch_invariant=True to Engine(...)
+    # Programmatic flide.settings.experimental_prefix_tree + session_mark_dtype propagation
     monkeypatch.setattr(flide_settings, "batch_invariant", False)
+    monkeypatch.delenv("FLIDE_TPU_PREFIX_TREE", raising=False)
     monkeypatch.delenv("FLIDE_TPU_SESSION_MARK_DTYPE", raising=False)
+    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", True)
+    monkeypatch.setattr(flide_settings, "session_mark_dtype", "bf16")
+    bb_settings = Qwen35Tpu(_MiniQwen35CausalLM().eval(), device=torch.device("cpu"), dtype=torch.float32)
+    assert bb_settings.experimental_prefix_tree is True
+    assert bb_settings.session_mark_dtype == "bf16"
+    assert bb_settings.radix_arena is not None and bb_settings.radix_arena.rec_pools[0].dtype == torch.bfloat16
+
+    # Also verify _serve_dist passes batch_invariant / experimental_prefix_tree / session_cache_gb and picks RadixBatcher vs Batcher
+    monkeypatch.setattr(flide_settings, "experimental_prefix_tree", False)
+    monkeypatch.setattr(flide_settings, "session_mark_dtype", "fp32")
     monkeypatch.setenv("WORLD_SIZE", "1")
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
 
     captured_engine_kwargs: dict = {}
+    used_batcher: list[str] = []
 
     class _FakeFamily:
         name = "fake"
 
     class _FakeEngine:
-        def __init__(self, *a, **kw):
+        def __init__(
+            self,
+            *a,
+            batch_invariant=False,
+            experimental_prefix_tree=False,
+            session_mark_dtype="fp32",
+            session_cache_gb=0.0,
+            **kw,
+        ):
             del a
-            captured_engine_kwargs.update(kw)
+            captured_engine_kwargs.clear()
+            captured_engine_kwargs.update(
+                batch_invariant=batch_invariant,
+                experimental_prefix_tree=experimental_prefix_tree,
+                session_mark_dtype=session_mark_dtype,
+                session_cache_gb=session_cache_gb,
+                **kw,
+            )
+
+    def _fake_batcher(*a, **kw):
+        del a, kw
+        used_batcher.append("Batcher")
+        return object()
+
+    def _fake_radix_batcher(*a, **kw):
+        del a, kw
+        used_batcher.append("RadixBatcher")
+        return object()
 
     fake_uvicorn = types.ModuleType("uvicorn")
     fake_uvicorn.run = lambda *a, **kw: None  # type: ignore[attr-defined]
@@ -1180,11 +1239,11 @@ def test_batch_invariant_propagation_flide_settings_and_serve_dist(monkeypatch):
     fake_offline = types.ModuleType("flide.runtime.offline")
     fake_offline.parse_kv = lambda _x: {}  # type: ignore[attr-defined]
     fake_online = types.ModuleType("flide.runtime.online")
-    fake_online.Batcher = lambda *a, **kw: object()  # type: ignore[attr-defined]
+    fake_online.Batcher = _fake_batcher  # type: ignore[attr-defined]
+    fake_online.RadixBatcher = _fake_radix_batcher  # type: ignore[attr-defined]
     fake_formats = types.ModuleType("flide.formats")
     fake_formats.detect = lambda _m, _c, _f: _FakeFamily()  # type: ignore[attr-defined]
 
-    import flide
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
     monkeypatch.setitem(sys.modules, "flide.api.serve", fake_serve)
     monkeypatch.setitem(sys.modules, "flide.api.server", fake_server)
@@ -1196,8 +1255,21 @@ def test_batch_invariant_propagation_flide_settings_and_serve_dist(monkeypatch):
     monkeypatch.setattr(cli_mod, "resolve_device", lambda _d: torch.device("cpu"))
     monkeypatch.setattr(cli_mod, "import_flide_pack", lambda: (lambda x, _d: x))
 
+    # 1. Default OFF + --batch-invariant -> plain Batcher, experimental_prefix_tree=False
     cli_mod._serve_dist(["--model", "dummy", "--device", "cpu", "--batch-invariant"])
-    assert captured_engine_kwargs.get("batch_invariant") is True
+    assert captured_engine_kwargs["batch_invariant"] is True
+    assert captured_engine_kwargs["experimental_prefix_tree"] is False
+    assert used_batcher == ["Batcher"]
+
+    # 2. Experimental ON -> RadixBatcher + session_cache_gb="auto" + experimental_prefix_tree=True
+    used_batcher.clear()
+    cli_mod._serve_dist([
+        "--model", "dummy", "--device", "cpu", "--experimental-prefix-tree", "--session-mark-dtype", "bf16",
+    ])
+    assert captured_engine_kwargs["experimental_prefix_tree"] is True
+    assert captured_engine_kwargs["session_mark_dtype"] == "bf16"
+    assert captured_engine_kwargs["session_cache_gb"] == "auto"
+    assert used_batcher == ["RadixBatcher"]
 
 
 def test_gdn_snapshot_slots_zero_width_clobber_hazards_and_fp32_pool_guard():
@@ -1366,16 +1438,367 @@ def test_paged_3span_attention_t0_rejection_and_jax_page_table_bounds():
 
 
 # ---------------------------------------------------------------------------
+# Adversarial Review Regression Tests (Live E2E, Pallas Interpret/MLIR, Donation, Atomicity)
+# ---------------------------------------------------------------------------
+
+
+def test_live_e2e_prefix_tree_w4_shared_rubric_and_w5_multistep_session_parity(monkeypatch):
+    """End-to-end Qwen35Tpu + TpuRequestGraphs prefix tree matches default flat path on W4 bursts & W5 multi-turn."""
+    monkeypatch.delenv("FLIDE_TPU_PREFIX_TREE", raising=False)
+    monkeypatch.delenv("FLIDE_TPU_SESSION_MARK_DTYPE", raising=False)
+    torch.manual_seed(999)
+    lm_ref = _MiniQwen35CausalLM().eval()
+    torch.manual_seed(999)
+    lm_tree = _MiniQwen35CausalLM().eval()
+
+    bb_ref = Qwen35Tpu(lm_ref, device=torch.device("cpu"), dtype=torch.float32, experimental_prefix_tree=False)
+    bb_tree = Qwen35Tpu(lm_tree, device=torch.device("cpu"), dtype=torch.float32, experimental_prefix_tree=True)
+    assert bb_ref.radix_arena is None
+    assert bb_tree.radix_arena is not None
+
+    g_ref = TpuRequestGraphs(bb_ref, flat_ladder=(512, 1024, 2048))
+    g_tree = TpuRequestGraphs(bb_tree, flat_ladder=(512, 1024, 2048))
+    g_tree.capture_tree()
+
+    vocab = int(bb_ref.lm.embed_tokens.num_embeddings)
+    hidden = int(bb_ref.lm.embed_tokens.embedding_dim)
+    rng = np.random.default_rng(42)
+    rubric_256 = rng.integers(1, vocab, size=256).tolist()
+    doc_a = rng.integers(1, vocab, size=140).tolist()
+    doc_b = rng.integers(1, vocab, size=60).tolist()
+    q1 = rng.integers(1, vocab, size=12).tolist()
+    q2 = rng.integers(1, vocab, size=15).tolist()
+    q3 = rng.integers(1, vocab, size=10).tolist()
+
+    # 1. W4 shared-rubric burst (cold): 2 requests sharing 256-token rubric, distinct docs + 2 branches each
+    w4_reqs = [
+        (rubric_256 + doc_a, [q1, q2]),
+        (rubric_256 + doc_b, [q2, q3]),
+    ]
+    y_ref_w4 = g_ref.run_flat(w4_reqs)
+    y_tree_w4 = g_tree.run_flat(w4_reqs)
+    assert y_ref_w4 is not None and y_tree_w4 is not None
+    assert y_ref_w4.shape == y_tree_w4.shape == (4, hidden)
+    assert (y_tree_w4 - y_ref_w4).abs().max().item() < 1e-4
+    assert bb_tree.radix_arena.used_pages >= 3  # 2 rubric pages + 1 doc_a aligned page
+    assert bb_tree.radix_arena.active_lease_count == 0
+    bb_tree.radix_arena.debug_invariants()
+
+    # 2. W5 multi-step agent session: Turn 2 extends Turn 1's cached rubric+doc_a (384 aligned tokens!) by 90 tokens
+    turn2_ext = rng.integers(1, vocab, size=90).tolist()
+    turn2_req = [(rubric_256 + doc_a + turn2_ext, [q1, q3])]
+    hits_before = bb_tree.radix_arena.hits
+    y_ref_t2 = g_ref.run_flat(turn2_req)
+    y_tree_t2 = g_tree.run_flat(turn2_req)
+    assert bb_tree.radix_arena.hits > hits_before  # Proves live cache hit on Turn 2!
+    assert y_ref_t2 is not None and y_tree_t2 is not None
+    assert (y_tree_t2 - y_ref_t2).abs().max().item() < 1e-4
+    assert bb_tree.radix_arena.active_lease_count == 0
+    bb_tree.radix_arena.debug_invariants()
+
+    # 3. Verify TpuTPBackbone mirrors radix_apply_step_plan / init_radix_arena / forward_tree
+    from flide_torchtpu.device import MIRRORED_BACKBONE_CALLS, MIRRORED_GRAPH_CALLS, TpuTPBackbone
+
+    assert "radix_apply_step_plan" in MIRRORED_GRAPH_CALLS
+    assert "radix_apply_step_plan" in MIRRORED_BACKBONE_CALLS
+    assert "init_radix_arena" in MIRRORED_BACKBONE_CALLS
+    assert hasattr(bb_tree, "radix_apply_step_plan")
+
+    sent: list[tuple] = []
+
+    class _FakeLink:
+        lock = __import__("threading").RLock()
+
+        def send(self, target, name, args, kwargs):
+            sent.append((target, name))
+
+    tp_bb = TpuTPBackbone(bb_tree, _FakeLink())  # type: ignore[arg-type]
+    tp_bb.init_radix_arena(max_pages=8, max_marks=4)
+    assert ("bb", "init_radix_arena") in sent
+
+
+def test_pallas_3span_interpret_exact_parity_and_tpu_mlir_no_xi1_concat():
+    """Real Pallas interpret=True parity (ppb=4, ppb=1, non-multiple lp=5, dump garbage) + Qwen3.5 TPU MLIR check."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax import export
+    from jax._src.pallas.mosaic import lowering as mosaic_lowering
+
+    rng = np.random.default_rng(123)
+    T, Hq, Hkv, D = 140, 4, 2, 128
+    max_pages, max_lp = 6, 5  # non-multiple of 4!
+    q = jnp.asarray(rng.standard_normal((T, Hq, D), dtype=np.float32))
+    k = jnp.asarray(rng.standard_normal((Hkv, max_pages + 1, TPU_PAGE, D), dtype=np.float32)).at[:, 0].set(1e5)
+    v = jnp.asarray(rng.standard_normal((Hkv, max_pages + 1, TPU_PAGE, D), dtype=np.float32)).at[:, 0].set(-1e5)
+    pt = jnp.array([3, 1, DUMP_PAGE_IDX, 5, 2], dtype=jnp.int32)
+    r = np.zeros((6, T), dtype=np.int32)
+    r[0, :] = 0
+    r[1, :] = 256
+    r[2, :] = 384
+    r[3, :] = 384 + np.arange(T, dtype=np.int32) + 1
+    # Query 0 attends additionally to dump page 2 [256, 384) -> must NOT leak +-1e5 garbage!
+    r[4, 0] = 256
+    r[5, 0] = 384
+    r_j = jnp.asarray(r)
+
+    for ppb in (4, 1):
+        out_p = paged_3span_attention_pallas(
+            q, k, v, pt, r_j, D ** -0.5, block_q=128, pages_per_compute_block=ppb, interpret=True
+        )
+        out_r = paged_3span_attention_ref(q, k, v, pt, r_j, D ** -0.5, pages_per_compute_block=ppb)
+        diff = float(jnp.max(jnp.abs(out_p - out_r)))
+        assert diff < 1e-5, f"Pallas interpret mismatch for ppb={ppb}: {diff}"
+
+    # Export Qwen3.5 shapes (D=256, Hq=16, Hkv=4, bq=256, ppb=4) to TPU MLIR and verify zero xi1 tpu.concatenate
+    captured_mlir: list[str] = []
+    orig_lower = mosaic_lowering.lower_jaxpr_to_pipelined_module
+
+    def _spy_lower(*a, **kw):
+        res = orig_lower(*a, **kw)
+        captured_mlir.append(str(res[0] if isinstance(res, tuple) else res))
+        return res
+
+    mosaic_lowering.lower_jaxpr_to_pipelined_module = _spy_lower
+    try:
+        fn = jax.jit(
+            lambda q_, k_, v_, pt_, r_: paged_3span_attention_pallas(
+                q_, k_, v_, pt_, r_, 256 ** -0.5, block_q=256, pages_per_compute_block=4
+            )
+        )
+        exported = export.export(fn, platforms=("tpu",))(
+            jax.ShapeDtypeStruct((256, 16, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((4, 9, 128, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((4, 9, 128, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8,), jnp.int32),
+            jax.ShapeDtypeStruct((6, 256), jnp.int32),
+        )
+        assert "tpu_custom_call" in exported.mlir_module()
+    finally:
+        mosaic_lowering.lower_jaxpr_to_pipelined_module = orig_lower
+
+    assert len(captured_mlir) == 1
+    for line in captured_mlir[0].splitlines():
+        if "tpu.concatenate" in line:
+            assert "xi1" not in line, f"Forbidden Mosaic i1 concatenate found: {line}"
+
+
+def test_gdn_buffer_donation_v3_signature_gating_bf16_round_and_bounds(monkeypatch):
+    """Verify donate_argnums forwarding, v3 signature gating, bf16 rounding, out_init cast, and CPU bounds/dup-write guards."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    captured_jax_op: dict[str, dict] = {}
+
+    class _FakeOp:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def register_fake(self, _f):
+            pass
+
+    def _fake_jax_op_with_donate(name, fn, *, donate_argnums=()):
+        captured_jax_op[name] = {"fn": fn, "donate_argnums": donate_argnums}
+        return _FakeOp(fn)
+
+    fake_pallas = types.ModuleType("torch_tpu._internal.pallas")
+    fake_pallas.jax_op = _fake_jax_op_with_donate  # type: ignore[attr-defined]
+    fake_internal = types.ModuleType("torch_tpu._internal")
+    fake_internal.pallas = fake_pallas  # type: ignore[attr-defined]
+    fake_torch_tpu = types.ModuleType("torch_tpu")
+    fake_torch_tpu._internal = fake_internal  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch_tpu", fake_torch_tpu)
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal", fake_internal)
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal.pallas", fake_pallas)
+    monkeypatch.setattr(gdn_mod, "_TREE_OP_CACHE", {})
+
+    # 1. While-loop op donates conv_pool (6) and rec_pool (7)
+    _get_tpu_gdn_tree_level_op(2, 4, 4, 4, 4, 0, "fp32", use_v3_state_indexed=False)
+    while_entry = next(v for k, v in captured_jax_op.items() if "tree_while" in k)
+    assert while_entry["donate_argnums"] == (6, 7)
+
+    # 2. v3_fn without `n_segs` receives distribution/prefill_only/zero_initialize_out, copies in-place, and rounds bf16
+    seen_kw: dict = {}
+
+    def _upstream_style_v3(
+        qkv, b, a, states, conv_weight, a_log, dt_bias,
+        query_start_loc, distribution, seq_lens,
+        read_state_indices, write_state_indices, prefill_only, zero_initialize_out,
+    ):
+        del b, a, conv_weight, a_log, dt_bias, query_start_loc, read_state_indices, write_state_indices
+        seen_kw.update(
+            distribution=distribution.tolist(),
+            seq_lens=seq_lens.tolist(),
+            prefill_only=prefill_only,
+            zero_initialize_out=zero_initialize_out,
+        )
+        cp, rp = states
+        # Return fresh non-aliased fp32 pool with fine value to verify in-place copy + bf16 rounding!
+        cp_new = cp.clone()
+        cp_new[1].fill_(2.5)
+        rp_new = rp.clone()
+        rp_new[1].fill_(1.0001234)
+        return (cp_new, rp_new), torch.ones(qkv.shape[0], 4, 4, dtype=qkv.dtype)
+
+    n_kq, n_v, d_k, d_v, K = 2, 4, 4, 4, 4
+    cd = 2 * n_kq * d_k + n_v * d_v
+    cp = torch.zeros(4, K - 1, cd, dtype=torch.float32)
+    rp = torch.zeros(4, n_v, d_k, d_v, dtype=torch.float32)
+    _, cp_ret, rp_ret = gdn_tree_level_step(
+        torch.zeros(8, cd), torch.zeros(8, n_v), torch.zeros(8, n_v),
+        torch.zeros(cd, 1, K), None, torch.zeros(n_v), torch.zeros(n_v),
+        cp, rp,
+        torch.tensor([0, 8], dtype=torch.int32), torch.tensor([8], dtype=torch.int32), 1,
+        torch.tensor([0], dtype=torch.int32), torch.tensor([1], dtype=torch.int32),
+        n_kq, n_v, d_k, d_v, mark_dtype="bf16", v3_fn=_upstream_style_v3,
+    )
+    assert seen_kw == {"distribution": [0, 0, 1], "seq_lens": [8], "prefill_only": True, "zero_initialize_out": True}
+    assert cp_ret is cp and rp_ret is rp  # In-place semantics!
+    assert float(cp[1, 0, 0].item()) == 2.5
+    # Verify bf16 rounding occurred on fp32 rec_pool when mark_dtype='bf16'
+    expected_bf16 = float(torch.tensor(1.0001234, dtype=torch.bfloat16).float().item())
+    assert float(rp[1, 0, 0, 0].item()) == expected_bf16
+
+    # 3. JAX while-loop casts fp32 out_init to bf16 qkv.dtype cleanly
+    out_j, _, _ = jax_gdn_tree_level_step_while(
+        jnp.zeros((8, cd), dtype=jnp.bfloat16),
+        jnp.zeros((8, n_v), dtype=jnp.bfloat16),
+        jnp.zeros((8, n_v), dtype=jnp.bfloat16),
+        jnp.zeros((cd, 1, K), dtype=jnp.float32),
+        jnp.zeros((n_v,), dtype=jnp.float32),
+        jnp.zeros((n_v,), dtype=jnp.float32),
+        jnp.zeros((4, K - 1, cd), dtype=jnp.float32),
+        jnp.zeros((4, n_v, d_k, d_v), dtype=jnp.float32),
+        jnp.array([0, 8], dtype=jnp.int32), jnp.array([8], dtype=jnp.int32),
+        jnp.array([1], dtype=jnp.int32), jnp.array([0], dtype=jnp.int32),
+        jnp.array([1], dtype=jnp.int32), jnp.array([False]),
+        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+        out_init=jnp.ones((8, n_v, d_v), dtype=jnp.float32),
+    )
+    assert out_j.dtype == jnp.bfloat16
+
+    # 4. CPU bounds checks & duplicate non-zero write_state_indices rejection
+    with pytest.raises(IndexError, match="read_state_indices"):
+        gdn_tree_level_step(
+            torch.zeros(8, cd), torch.zeros(8, n_v), torch.zeros(8, n_v),
+            torch.zeros(cd, 1, K), None, torch.zeros(n_v), torch.zeros(n_v),
+            cp, rp, torch.tensor([0, 8], dtype=torch.int32), torch.tensor([8], dtype=torch.int32), 1,
+            torch.tensor([99], dtype=torch.int32), torch.tensor([1], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v,
+        )
+    with pytest.raises(IndexError, match="write_state_indices"):
+        gdn_tree_level_step(
+            torch.zeros(8, cd), torch.zeros(8, n_v), torch.zeros(8, n_v),
+            torch.zeros(cd, 1, K), None, torch.zeros(n_v), torch.zeros(n_v),
+            cp, rp, torch.tensor([0, 8], dtype=torch.int32), torch.tensor([8], dtype=torch.int32), 1,
+            torch.tensor([0], dtype=torch.int32), torch.tensor([99], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v,
+        )
+    with pytest.raises(IndexError, match="snapshot_slots"):
+        gdn_tree_level_step(
+            torch.zeros(128, cd), torch.zeros(128, n_v), torch.zeros(128, n_v),
+            torch.zeros(cd, 1, K), None, torch.zeros(n_v), torch.zeros(n_v),
+            cp, rp, torch.tensor([0, 128], dtype=torch.int32), torch.tensor([128], dtype=torch.int32), 1,
+            torch.tensor([0], dtype=torch.int32), torch.tensor([1], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v, snapshot_every=128, snapshot_slots=torch.tensor([[99]], dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        gdn_tree_level_step(
+            torch.zeros(16, cd), torch.zeros(16, n_v), torch.zeros(16, n_v),
+            torch.zeros(cd, 1, K), None, torch.zeros(n_v), torch.zeros(n_v),
+            cp, rp, torch.tensor([0, 8, 16], dtype=torch.int32), torch.tensor([8, 8], dtype=torch.int32), 2,
+            torch.tensor([0, 0], dtype=torch.int32), torch.tensor([2, 2], dtype=torch.int32),
+            n_kq, n_v, d_k, d_v, skip_writeback=torch.tensor([False, False]),
+        )
+
+
+def test_arena_dump_budget_deduction_atomic_step_plan_and_media_key_rebucket(monkeypatch):
+    """Dump-slot budget deduction, strictly atomic apply_step_plan, unified empty media keys, and 64->128 rebucket."""
+    # 1. Dump-slot deduction guarantees physical pool_bytes <= budget_bytes when allocate_buffers=True
+    probe = TPURadixKVArena(
+        num_attn_layers=2, num_kv_heads=2, head_dim=16, max_pages=1, max_marks=1,
+        num_gdn_layers=2, gdn_num_v_heads=2, gdn_head_k_dim=8, gdn_head_v_dim=8, gdn_conv_dim=16,
+        allocate_buffers=False,
+    )
+    budget = 6 * probe.kv_page_bytes + 3 * probe.mark_slot_bytes
+    sized = TPURadixKVArena(
+        num_attn_layers=2, num_kv_heads=2, head_dim=16, budget_bytes=budget,
+        num_gdn_layers=2, gdn_num_v_heads=2, gdn_head_k_dim=8, gdn_head_v_dim=8, gdn_conv_dim=16,
+        allocate_buffers=True,
+    )
+    assert sized.pool_bytes <= budget
+    sized.debug_invariants()
+
+    # 2. Qwen35Tpu.init_radix_arena honors FLIDE_TPU_RADIX_BUDGET_GB instead of hardcoded max_pages=256
+    monkeypatch.setenv("FLIDE_TPU_RADIX_BUDGET_GB", "0.001")  # ~1 MiB
+    bb = Qwen35Tpu(_MiniQwen35CausalLM().eval(), device=torch.device("cpu"), dtype=torch.float32, experimental_prefix_tree=True)
+    assert bb.radix_arena is not None
+    assert bb.radix_arena.pool_bytes <= int(0.001 * (2 ** 30))
+    assert bb.radix_arena.max_pages != 256
+
+    # 3. apply_step_plan atomicity: failing mark_ops must leave generation/step_id/pages/marks untouched
+    w = TPURadixKVArena(
+        num_attn_layers=1, num_kv_heads=2, head_dim=8, max_pages=4,
+        num_gdn_layers=1, gdn_num_v_heads=2, gdn_head_k_dim=8, gdn_head_v_dim=8,
+        gdn_conv_dim=16, max_marks=2, allocate_buffers=False,
+    )
+    snap_before = (w.generation, w.step_id, set(w._allocated_pages), list(w._free_pages), set(w._allocated_marks), list(w._free_marks))
+    bad_plan = StepPlan(
+        step_id=5,
+        generation=1,  # triggers generation bump if not atomic!
+        page_table=np.array([1], dtype=np.int32),
+        write_pages=np.array([1], dtype=np.int32),
+        mark_slots=np.empty(0, dtype=np.int32),
+        read_mark_slots=np.empty(0, dtype=np.int32),
+        evicted_pages=np.empty(0, dtype=np.int32),
+        evicted_marks=np.empty(0, dtype=np.int32),
+        page_ops=np.array([1], dtype=np.int32),
+        mark_ops=np.array([-1], dtype=np.int32),  # invalid: evicts unallocated mark 1!
+    )
+    with pytest.raises(ValueError, match="unallocated"):
+        w.apply_step_plan(bad_plan)
+    assert (w.generation, w.step_id, set(w._allocated_pages), list(w._free_pages), set(w._allocated_marks), list(w._free_marks)) == snap_before
+
+    # 4. Unified empty media keys ("" == b"" == None) and 2-to-1 64->128 re-bucketing
+    blk = _make_block(7)
+    a_m = TPURadixKVArena(num_attn_layers=1, num_kv_heads=2, head_dim=8, max_pages=6, allocate_buffers=False)
+    ins_none = a_m.insert(blk, media_keys=[None])
+    assert a_m.match(blk, media_keys=[""]).matched_pages == ins_none.page_ids
+    assert a_m.match(blk, media_keys=[b""]).matched_pages == ins_none.page_ids
+    assert a_m.match(blk, media_keys="").matched_pages == ins_none.page_ids
+
+    rb_none = rebucket_media_keys_64_to_128([None, "", b"", None], 2)
+    assert rb_none == (None, None)
+    rb_a0 = rebucket_media_keys_64_to_128(["imgA", None], 1)
+    rb_0a = rebucket_media_keys_64_to_128([None, "imgA"], 1)
+    rb_ab = rebucket_media_keys_64_to_128(["imgA", "imgB"], 1)
+    assert rb_a0[0] is not None and rb_0a[0] is not None and rb_ab[0] is not None
+    assert len({rb_a0[0], rb_0a[0], rb_ab[0]}) == 3
+
+
+# ---------------------------------------------------------------------------
 # Isolation & Zero-Touch Guarantees
 # ---------------------------------------------------------------------------
 
 
 def test_fork_attention_py_untouched_and_default_path_unchanged(monkeypatch):
-    """Verify fork_attention.py has zero git diff (working tree & vs main) and default path is unchanged."""
+    """Verify fork_attention.py has zero git diff (working tree & vs origin/main or main) and default path is unchanged."""
     repo_root = Path(__file__).resolve().parents[1]
+    base_ref = None
+    for cand in ("origin/main", "main"):
+        probe = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", cand],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            base_ref = cand
+            break
+    assert base_ref is not None, "Neither origin/main nor main ref found in repository"
+
     for diff_cmd in (
         ["git", "diff", "--", "src/flide_torchtpu/kernels/fork_attention.py"],
-        ["git", "diff", "main", "--", "src/flide_torchtpu/kernels/fork_attention.py"],
+        ["git", "diff", base_ref, "--", "src/flide_torchtpu/kernels/fork_attention.py"],
     ):
         proc = subprocess.run(
             diff_cmd,

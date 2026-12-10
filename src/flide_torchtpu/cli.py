@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import inspect
 import logging
 import os
 import pickle
@@ -472,11 +473,12 @@ def build_serve_dist_parser() -> argparse.ArgumentParser:
 def resolve_prefix_tree_cli_options(args: argparse.Namespace) -> dict[str, Any]:
     """Resolve and validate opt-in prefix-tree + session-mark-dtype CLI flags."""
     batch_inv = bool(getattr(args, "batch_invariant", False))
+    enabled = bool(getattr(args, "experimental_prefix_tree", False) or is_prefix_tree_enabled())
     mark_dtype = resolve_session_mark_dtype(
         getattr(args, "session_mark_dtype", None),
         batch_invariant=batch_inv,
+        experimental_prefix_tree=enabled,
     )
-    enabled = bool(getattr(args, "experimental_prefix_tree", False) or is_prefix_tree_enabled())
     opts: dict[str, Any] = {
         "experimental_prefix_tree": enabled,
         "session_mark_dtype": mark_dtype,
@@ -494,9 +496,9 @@ def _serve_dist(argv: list[str]) -> None:
     from flide import backbones, formats
     from flide.api.serve import _family_options, default_name, freeze_heap
     from flide.api.server import create_app
+    from flide.runtime import online as flide_online
     from flide.runtime.engine import Engine, model_config, resolve_model
     from flide.runtime.offline import parse_kv
-    from flide.runtime.online import Batcher
 
     from .device import TpuTPBackbone
 
@@ -613,6 +615,17 @@ def _serve_dist(argv: list[str]) -> None:
             flide_tp.launch = _attach_prelaunched  # type: ignore[assignment]
             bb_opts["tp"] = tp_size
 
+        engine_params = inspect.signature(Engine.__init__).parameters
+        engine_extra: dict[str, Any] = {}
+        if "batch_invariant" in engine_params:
+            engine_extra["batch_invariant"] = prefix_tree_opts["batch_invariant"]
+        if "experimental_prefix_tree" in engine_params:
+            engine_extra["experimental_prefix_tree"] = prefix_tree_opts["experimental_prefix_tree"]
+        if "session_mark_dtype" in engine_params:
+            engine_extra["session_mark_dtype"] = prefix_tree_opts["session_mark_dtype"]
+        if prefix_tree_opts["experimental_prefix_tree"] and "session_cache_gb" in engine_params:
+            engine_extra["session_cache_gb"] = "auto"
+
         engine = Engine(
             model_dir,
             format=family.name,
@@ -620,10 +633,15 @@ def _serve_dist(argv: list[str]) -> None:
             dtype=args.dtype,
             backbone_options=bb_opts,
             capture=not args.no_compile,
-            batch_invariant=prefix_tree_opts["batch_invariant"],
+            **engine_extra,
             **fmt_opts,
         )
-        batcher = Batcher(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
+        batcher_cls = (
+            getattr(flide_online, "RadixBatcher", flide_online.Batcher)
+            if prefix_tree_opts["experimental_prefix_tree"]
+            else flide_online.Batcher
+        )
+        batcher = batcher_cls(engine, planners=args.planners, window_ms=args.batch_window_ms, gather_ms=args.gather_ms)
         freeze_heap()
         name = args.name or default_name(args.model)
         app = create_app(engine, model_name=name, batcher=batcher)
@@ -642,8 +660,41 @@ def _serve_dist(argv: list[str]) -> None:
             dist.destroy_process_group()
 
 
-def _extract_tpu_prefix_tree_flags(argv: list[str]) -> tuple[list[str], dict[str, Any]]:
-    """Strip and validate TPU-specific prefix-tree CLI flags for `flide-tpu serve/verify/run`."""
+def _flide_serve_supports_prefix_tree() -> bool:
+    """Return True iff installed `flide.api.serve` natively accepts `--experimental-prefix-tree`."""
+    try:
+        from flide.api import serve as flide_serve
+
+        p = argparse.ArgumentParser()
+        sub = p.add_subparsers()
+        flide_serve.add_parser(sub)
+        serve_p = sub.choices.get("serve")
+        if serve_p is None:
+            return False
+        opts = getattr(serve_p, "_option_string_actions", {})
+        return "--experimental-prefix-tree" in opts and "--session-mark-dtype" in opts
+    except Exception:
+        return False
+
+
+def _extract_tpu_prefix_tree_flags(
+    argv: list[str],
+    *,
+    keep_flide_flags: bool | None = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Validate and optionally preserve/strip prefix-tree CLI flags for `flide-tpu serve/verify/run`.
+
+    When `flide`'s `serve` parser natively supports `--experimental-prefix-tree` and
+    `--session-mark-dtype`, those flags are preserved in `remaining` so `flide/api/serve.py`
+    enforces `--lora` refusal, reports `"experimental"` in `/v1/models` and `/stats`, and
+    builds `RadixBatcher`. On legacy `flide` or non-`serve` subcommands, they are stripped and
+    forwarded via `FLIDE_TPU_PREFIX_TREE` / `FLIDE_TPU_SESSION_MARK_DTYPE`.
+    """
+    keep = (
+        bool(keep_flide_flags)
+        if keep_flide_flags is not None
+        else bool(argv and argv[0] == "serve" and _flide_serve_supports_prefix_tree())
+    )
     remaining: list[str] = []
     prefix_flag = False
     mark_dtype: str | None = None
@@ -653,14 +704,20 @@ def _extract_tpu_prefix_tree_flags(argv: list[str]) -> tuple[list[str], dict[str
         tok = argv[i]
         if tok == "--experimental-prefix-tree":
             prefix_flag = True
+            if keep:
+                remaining.append(tok)
             i += 1
         elif tok == "--session-mark-dtype":
             if i + 1 >= len(argv):
                 raise SystemExit("--session-mark-dtype requires a value ('fp32' or 'bf16')")
             mark_dtype = argv[i + 1]
+            if keep:
+                remaining.extend([tok, mark_dtype])
             i += 2
         elif tok.startswith("--session-mark-dtype="):
             mark_dtype = tok.split("=", 1)[1]
+            if keep:
+                remaining.append(tok)
             i += 1
         elif tok == "--batch-invariant":
             batch_inv = True
@@ -669,12 +726,17 @@ def _extract_tpu_prefix_tree_flags(argv: list[str]) -> tuple[list[str], dict[str
         else:
             remaining.append(tok)
             i += 1
+    enabled = bool(prefix_flag or is_prefix_tree_enabled())
     try:
-        resolved_dtype = resolve_session_mark_dtype(mark_dtype, batch_invariant=batch_inv)
+        resolved_dtype = resolve_session_mark_dtype(
+            mark_dtype,
+            batch_invariant=batch_inv,
+            experimental_prefix_tree=enabled,
+        )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     return remaining, {
-        "experimental_prefix_tree": bool(prefix_flag or is_prefix_tree_enabled()),
+        "experimental_prefix_tree": enabled,
         "session_mark_dtype": resolved_dtype,
         "batch_invariant": batch_inv,
         "explicit_prefix_flag": prefix_flag,

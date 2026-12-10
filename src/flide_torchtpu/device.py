@@ -160,13 +160,22 @@ class _TpuLink:
             p.join(timeout=30)
 
 
+MIRRORED_BACKBONE_CALLS = {
+    "init_radix_arena",
+    "radix_apply_step_plan",
+    "forward_tree",
+}
+
 MIRRORED_GRAPH_CALLS = {
     "run",
     "run_flat",
+    "run_tree",
     "capture",
     "capture_all",
     "capture_flat",
+    "capture_tree",
     "reset",
+    "radix_apply_step_plan",
 }
 
 
@@ -174,7 +183,7 @@ class TpuTPBackbone(_TpuMirror):
     """Rank-0 TP backbone wrapper mirroring calls to TorchTPU worker processes."""
 
     def __init__(self, local: Any, link: _TpuLink):
-        super().__init__(local, "bb", (), link)
+        super().__init__(local, "bb", MIRRORED_BACKBONE_CALLS, link)
         object.__setattr__(self, "_graphs", None)
 
     def forward(self, b, pad_to: int | None = None):
