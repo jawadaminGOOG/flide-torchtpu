@@ -7,10 +7,15 @@ from .qwen35 import Qwen35Tpu
 
 
 def register_qwen35():
-    """Programmatic helper returning `Qwen35Tpu` only when TPU backend is enabled."""
+    """Programmatic helper registering and returning `Qwen35Tpu` only when TPU backend is enabled."""
     if not is_tpu_backend_enabled():
         raise RuntimeError("TPU backend disabled (no TPU detected and FLIDE_BACKEND != tpu)")
     ensure_tpu_imported()
+    try:
+        from flide import backbones as flide_backbones
+        flide_backbones.register(Qwen35Tpu)
+    except ImportError:
+        pass
     return Qwen35Tpu
 
 
