@@ -226,8 +226,9 @@ class TpuRequestGraphs:
         del chunks
         if not requests or requests > self.p_max or branches > self.b_max or reads > self.r_max:
             return None
+        need = max(tokens, reads)
         for T in self.flat_ladder:
-            if T >= tokens:
+            if T >= need:
                 return T
         return None
 
@@ -248,7 +249,8 @@ class TpuRequestGraphs:
         branch_cu = np.zeros(self.b_max + 1, dtype=np.int32)
         branch_lens = np.zeros(self.b_max, dtype=np.int32)
         branch_h0 = np.zeros(self.b_max, dtype=np.int32)
-        reads = np.zeros(self.r_max, dtype=np.int32)
+        r_bucket = min(self.r_max, int(T))
+        reads = np.zeros(r_bucket, dtype=np.int32)
 
         # Normalize single-branch requests into one causal sequence (matching Flide)
         items = []
@@ -510,6 +512,7 @@ class TpuRequestGraphs:
             dev = self.device
             for T in target_rungs:
                 p_bucket = self.bb._select_tree_p_bucket(max(16, (int(T) + TPU_PAGE - 1) // TPU_PAGE))
+                r_bucket = min(r_max, int(T))
                 try:
                     out = self._tree_compiled_fn(
                         torch.zeros(T, dtype=torch.int32, device=dev),
@@ -523,7 +526,7 @@ class TpuRequestGraphs:
                         torch.zeros((4, s_max), dtype=torch.int32, device=dev),
                         torch.zeros((4, s_max), dtype=torch.int32, device=dev),
                         torch.ones((4, s_max), dtype=torch.bool, device=dev),
-                        torch.zeros(r_max, dtype=torch.int32, device=dev),
+                        torch.zeros(r_bucket, dtype=torch.int32, device=dev),
                     )
                     synchronize(dev)
                     _ = out[0, 0].item()

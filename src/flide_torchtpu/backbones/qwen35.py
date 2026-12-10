@@ -1413,9 +1413,20 @@ class Qwen35Tpu(_FlideBackbone):
             if T_live == 0 or len(page_table_list) == 0:
                 return None
 
-            T_bucket = next((t for t in flat_ladder if t >= T_live), None)
+            n_reads_est = 0
+            for _, sufs, b_spots, p_spots in norm_items:
+                if not sufs:
+                    n_reads_est += len(p_spots) if p_spots is not None else 1
+                else:
+                    for k in range(len(sufs)):
+                        n_reads_est += len(b_spots[k]) if b_spots is not None else 1
+            if n_reads_est > r_max:
+                return None
+
+            T_bucket = next((t for t in flat_ladder if t >= max(T_live, n_reads_est)), None)
             if T_bucket is None:
                 return None
+            r_bucket = min(r_max, int(T_bucket))
             if max(len(l0_segs), len(l1_segs), len(l2_segs), len(l3_segs)) > s_max:
                 return None
             P_bucket = self._select_tree_p_bucket(len(page_table_list))
@@ -1636,12 +1647,12 @@ class Qwen35Tpu(_FlideBackbone):
                                 reads_list.append(b_start + a)
 
             n_reads = len(reads_list)
-            if n_reads > r_max:
+            if n_reads > r_bucket:
                 return None
-            reads_np = np.zeros(r_max, dtype=np.int32)
+            reads_np = np.zeros(r_bucket, dtype=np.int32)
             reads_np[:n_reads] = reads_list
 
-            self._last_tree_bucket = (T_bucket, P_bucket, s_max, r_max)
+            self._last_tree_bucket = (T_bucket, P_bucket, s_max, r_bucket)
             self._last_tree_kv_written_pages = {int(v // TPU_PAGE) for v in kv_write_np.tolist() if v >= TPU_PAGE}
             self._last_tree_active_levels = len(active_lv_ids)
 

@@ -1840,7 +1840,7 @@ def test_forward_tree_static_buckets_pre_registered_ops_mixed_marks_cleanup_and_
     y2 = g_tree.run_flat(req_173)
     b2 = bb_tree._last_tree_bucket
     assert y1 is not None and y2 is not None
-    assert b1 == b2 == (512, 16, 256, 1024)
+    assert b1 == b2 == (512, 16, 256, 512)
     # Uncached T_live > flat_max returns None from forward_tree (falls back cleanly, no unwritten entries leaked)
     req_fresh_140 = [(rng.integers(1, vocab, size=130).tolist(), [rng.integers(1, vocab, size=10).tolist()])]
     assert bb_tree.forward_tree(req_fresh_140, flat_ladder=(64, 128)) is None
@@ -2139,3 +2139,33 @@ def test_tp_launch_and_serve_dist_accept_prefix_tree_kwargs(monkeypatch):
     assert attach_load_kw["tp"] == (0, 2)
     assert attach_load_kw["experimental_prefix_tree"] is True
     assert attach_load_kw["session_mark_dtype"] == "bf16"
+
+
+def test_r_max_capped_per_bucket_in_flat_and_tree(monkeypatch):
+    """When FLIDE_TPU_R_MAX=20480 (e.g. Clef W3), small T buckets cap reads to min(r_max, T) with zero overflow."""
+    monkeypatch.setenv("FLIDE_TPU_PREFIX_TREE", "1")
+    bb = build_mini_backbone(seed=137)
+    g = TpuRequestGraphs(bb, flat_ladder=(64, 256, 1024), r_max=20480)
+
+    # 1. Flat staging: 10 tokens with 10 reads -> T=64, reads tensor capped to shape (64,) NOT (20480,)!
+    req_small = [([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [], False, False, tuple(range(10)))]
+    T_sel = g.flat_shape(req_small)
+    assert T_sel == 64
+    tensors, nread = g._stage_flat(req_small, T_sel)
+    assert nread == 10
+    assert tensors[-1].shape == (64,), f"Expected reads capped at T=64, got {tensors[-1].shape}"
+
+    # 2. Edge case: repeated read spots > tokens (80 reads on 10 tokens) promotes T to 256 so reads never overflows!
+    req_many_spots = [([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [], False, False, tuple([0] * 80))]
+    T_promoted = g.flat_shape(req_many_spots)
+    assert T_promoted == 256
+    tensors2, nread2 = g._stage_flat(req_many_spots, T_promoted)
+    assert nread2 == 80
+    assert tensors2[-1].shape == (256,)
+
+    # 3. Tree staging: forward_tree caps r_bucket to min(r_max, T_bucket) = 256 on small prefix-tree steps!
+    out = g.run_tree([([10, 11, 12, 13, 14, 15], [[20, 21], [22, 23]])])
+    assert out is not None and out.shape[0] == 2
+    assert bb._last_tree_bucket is not None
+    assert bb._last_tree_bucket[0] == 64 and bb._last_tree_bucket[3] == 64
+
