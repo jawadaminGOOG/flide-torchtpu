@@ -254,18 +254,19 @@ def test_gdn_pallas_interpret_parity_single_tree_skip_empty_snapshots_bf16_and_c
     skip0 = jnp.array([False, True, True])
     snaps0 = jnp.array([[2, 0], [0, 0], [0, 0]], dtype=jnp.int32)
 
-    o_p0, cp_p0, rp_p0 = fused_tree_conv1d_gdn_pallas(
-        qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp0, rp0,
-        seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
-        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
-        snapshot_every=128, snapshot_slots=snaps0, mark_dtype="fp32", interpret=True,
-    )
-    o_w0, cp_w0, rp_w0 = jax_gdn_tree_level_step_while(
-        qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp0, rp0,
-        seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
-        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
-        snapshot_every=128, snapshot_slots=snaps0, mark_dtype="fp32",
-    )
+    with jax.default_matmul_precision("highest"):
+        o_p0, cp_p0, rp_p0 = fused_tree_conv1d_gdn_pallas(
+            qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp0, rp0,
+            seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+            snapshot_every=128, snapshot_slots=snaps0, mark_dtype="fp32", interpret=True,
+        )
+        o_w0, cp_w0, rp_w0 = jax_gdn_tree_level_step_while(
+            qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp0, rp0,
+            seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+            snapshot_every=128, snapshot_slots=snaps0, mark_dtype="fp32",
+        )
 
     assert np.max(np.abs(np.asarray(o_p0[:L_s]) - o_torch.numpy())) < 1e-5
     assert np.max(np.abs(np.asarray(cp_p0[1]) - conv_st_t.numpy())) < 1e-5
@@ -285,18 +286,19 @@ def test_gdn_pallas_interpret_parity_single_tree_skip_empty_snapshots_bf16_and_c
     w_idx1 = jnp.array([3, 4, 0], dtype=jnp.int32)
     skip1 = jnp.array([True, True, True])
 
-    o_p1, cp_p1, rp_p1 = fused_tree_conv1d_gdn_pallas(
-        qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp_p0, rp_p0,
-        seg_cu1, seg_lens1, n_segs1, r_idx1, w_idx1, skip1,
-        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
-        out_init=o_p0, interpret=True,
-    )
-    o_w1, cp_w1, rp_w1 = jax_gdn_tree_level_step_while(
-        qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp_w0, rp_w0,
-        seg_cu1, seg_lens1, n_segs1, r_idx1, w_idx1, skip1,
-        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
-        out_init=o_w0,
-    )
+    with jax.default_matmul_precision("highest"):
+        o_p1, cp_p1, rp_p1 = fused_tree_conv1d_gdn_pallas(
+            qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp_p0, rp_p0,
+            seg_cu1, seg_lens1, n_segs1, r_idx1, w_idx1, skip1,
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+            out_init=o_p0, interpret=True,
+        )
+        o_w1, cp_w1, rp_w1 = jax_gdn_tree_level_step_while(
+            qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp_w0, rp_w0,
+            seg_cu1, seg_lens1, n_segs1, r_idx1, w_idx1, skip1,
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+            out_init=o_w0,
+        )
     assert float(jnp.max(jnp.abs(o_p1 - o_w1))) < 1e-5
     # Leaves skipped writeback: pools must be bit-identical to pre-L1 state (slots 3 and 4 remain 0)
     assert jnp.array_equal(cp_p1, cp_p0)
@@ -323,16 +325,17 @@ def test_gdn_pallas_interpret_parity_single_tree_skip_empty_snapshots_bf16_and_c
             seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
             n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K, mark_dtype="fp32", interpret=True,
         )
-    o_pb, cp_pb, rp_pb = fused_tree_conv1d_gdn_pallas(
-        qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp0, rp0_bf16,
-        seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
-        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K, mark_dtype="bf16", interpret=True,
-    )
-    o_wb, cp_wb, rp_wb = jax_gdn_tree_level_step_while(
-        qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp0, rp0_bf16,
-        seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
-        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K, mark_dtype="bf16",
-    )
+    with jax.default_matmul_precision("highest"):
+        o_pb, cp_pb, rp_pb = fused_tree_conv1d_gdn_pallas(
+            qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp0, rp0_bf16,
+            seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K, mark_dtype="bf16", interpret=True,
+        )
+        o_wb, cp_wb, rp_wb = jax_gdn_tree_level_step_while(
+            qkv_j, b_j, a_j, cw_j, alog_j, dtb_j, cp0, rp0_bf16,
+            seg_cu0, seg_lens0, n_segs0, r_idx0, w_idx0, skip0,
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K, mark_dtype="bf16",
+        )
     assert rp_pb.dtype == jnp.bfloat16
     assert float(jnp.max(jnp.abs(o_pb - o_wb))) < 1e-5
     assert float(jnp.max(jnp.abs(rp_pb.astype(jnp.float32) - rp_wb.astype(jnp.float32)))) < 1e-4
@@ -341,18 +344,19 @@ def test_gdn_pallas_interpret_parity_single_tree_skip_empty_snapshots_bf16_and_c
     qkv_corr = jnp.tile(jnp.ones((1, cd), dtype=jnp.float32) * 0.7, (128, 1))
     b_corr = jnp.full((128, n_v), 2.5, dtype=jnp.float32)  # sigmoid(2.5) ~ 0.924
     a_corr = jnp.full((128, n_v), -4.0, dtype=jnp.float32)  # very small decay (high correlation!)
-    o_pc, _, rp_pc = fused_tree_conv1d_gdn_pallas(
-        qkv_corr, b_corr, a_corr, cw_j, alog_j, dtb_j, cp0, rp0,
-        jnp.array([0, 128], dtype=jnp.int32), jnp.array([128], dtype=jnp.int32), jnp.array([1], dtype=jnp.int32),
-        jnp.array([0], dtype=jnp.int32), jnp.array([1], dtype=jnp.int32), jnp.array([False]),
-        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K, interpret=True,
-    )
-    o_wc, _, rp_wc = jax_gdn_tree_level_step_while(
-        qkv_corr, b_corr, a_corr, cw_j, alog_j, dtb_j, cp0, rp0,
-        jnp.array([0, 128], dtype=jnp.int32), jnp.array([128], dtype=jnp.int32), jnp.array([1], dtype=jnp.int32),
-        jnp.array([0], dtype=jnp.int32), jnp.array([1], dtype=jnp.int32), jnp.array([False]),
-        n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
-    )
+    with jax.default_matmul_precision("highest"):
+        o_pc, _, rp_pc = fused_tree_conv1d_gdn_pallas(
+            qkv_corr, b_corr, a_corr, cw_j, alog_j, dtb_j, cp0, rp0,
+            jnp.array([0, 128], dtype=jnp.int32), jnp.array([128], dtype=jnp.int32), jnp.array([1], dtype=jnp.int32),
+            jnp.array([0], dtype=jnp.int32), jnp.array([1], dtype=jnp.int32), jnp.array([False]),
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K, interpret=True,
+        )
+        o_wc, _, rp_wc = jax_gdn_tree_level_step_while(
+            qkv_corr, b_corr, a_corr, cw_j, alog_j, dtb_j, cp0, rp0,
+            jnp.array([0, 128], dtype=jnp.int32), jnp.array([128], dtype=jnp.int32), jnp.array([1], dtype=jnp.int32),
+            jnp.array([0], dtype=jnp.int32), jnp.array([1], dtype=jnp.int32), jnp.array([False]),
+            n_kq=n_kq, n_v=n_v, d_k=d_k, d_v=d_v, kernel_size=K,
+        )
     assert bool(jnp.all(jnp.isfinite(o_pc))) and bool(jnp.all(jnp.isfinite(rp_pc)))
     assert float(jnp.max(jnp.abs(o_pc - o_wc))) < 1e-4
     assert float(jnp.max(jnp.abs(rp_pc - rp_wc))) < 1e-4
@@ -463,14 +467,15 @@ def test_gdn_pallas_48head_vmem_tiling_and_tpu_mosaic_mlir_lowering():
     ri_z = jnp.array([0, 0], dtype=jnp.int32)
     wi_z = jnp.array([1, 2], dtype=jnp.int32)
     sk_z = jnp.array([False, False])
-    o_pz, cp_pz, rp_pz = fused_tree_conv1d_gdn_pallas(
-        qkv_z, b_z, a_z, cw_z, al_z, db_z, cp_z, rp_z, cu_z, sl_z, ns_z, ri_z, wi_z, sk_z,
-        n_kq=nkq_z, n_v=nv_z, d_k=dk_z, d_v=dv_z, kernel_size=K_z, head_group=2, interpret=True,
-    )
-    o_wz, cp_wz, rp_wz = jax_gdn_tree_level_step_while(
-        qkv_z, b_z, a_z, cw_z, al_z, db_z, cp_z, rp_z, cu_z, sl_z, ns_z, ri_z, wi_z, sk_z,
-        n_kq=nkq_z, n_v=nv_z, d_k=dk_z, d_v=dv_z, kernel_size=K_z,
-    )
+    with jax.default_matmul_precision("highest"):
+        o_pz, cp_pz, rp_pz = fused_tree_conv1d_gdn_pallas(
+            qkv_z, b_z, a_z, cw_z, al_z, db_z, cp_z, rp_z, cu_z, sl_z, ns_z, ri_z, wi_z, sk_z,
+            n_kq=nkq_z, n_v=nv_z, d_k=dk_z, d_v=dv_z, kernel_size=K_z, head_group=2, interpret=True,
+        )
+        o_wz, cp_wz, rp_wz = jax_gdn_tree_level_step_while(
+            qkv_z, b_z, a_z, cw_z, al_z, db_z, cp_z, rp_z, cu_z, sl_z, ns_z, ri_z, wi_z, sk_z,
+            n_kq=nkq_z, n_v=nv_z, d_k=dk_z, d_v=dv_z, kernel_size=K_z,
+        )
     assert float(jnp.max(jnp.abs(o_pz - o_wz))) < 1e-5
     assert float(jnp.max(jnp.abs(cp_pz - cp_wz))) < 1e-5
     assert float(jnp.max(jnp.abs(rp_pz - rp_wz))) < 1e-5
