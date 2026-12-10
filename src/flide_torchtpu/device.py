@@ -17,9 +17,50 @@ def ensure_tpu_imported() -> bool:
     """Import torch_tpu lazily so PrivateUse1 'tpu' device type is registered."""
     try:
         import torch_tpu  # noqa: F401
+        install_flide_env_shim()
         return True
     except Exception:
         return False
+
+
+def install_flide_env_shim() -> None:
+    """Route Flide's `env.synchronize`/`env.empty_cache` on TPU through `torch.accelerator` instead of internal
+    `torch.tpu.synchronize()` (which newer `torch_tpu` builds restrict to PyTorch internals)."""
+    try:
+        from flide.runtime import env as flide_env
+    except Exception:
+        return
+    if getattr(flide_env, "_torchtpu_shimmed", False):
+        return
+    orig_sync = flide_env.synchronize
+    orig_empty = flide_env.empty_cache
+
+    def _sync(device) -> None:
+        if is_tpu_device(device):
+            synchronize(device)
+            return
+        orig_sync(device)
+
+    def _empty(device) -> None:
+        if is_tpu_device(device):
+            acc = getattr(torch, "accelerator", None)
+            if acc is not None and hasattr(acc, "empty_cache") and acc.is_available():
+                try:
+                    acc.empty_cache()
+                except Exception:
+                    pass
+            return
+        orig_empty(device)
+
+    flide_env.synchronize = _sync
+    flide_env.empty_cache = _empty
+    flide_env._torchtpu_shimmed = True
+    try:
+        from flide.runtime import engine as flide_engine
+        flide_engine.synchronize = _sync
+        flide_engine.empty_cache = _empty
+    except Exception:
+        pass
 
 
 def is_tpu_device(device: str | torch.device) -> bool:
