@@ -331,7 +331,12 @@ class TpuRequestGraphs:
             return
         if getattr(self.bb, "radix_arena", None) is None and hasattr(self.bb, "init_radix_arena"):
             self.bb.init_radix_arena()
-        if is_tpu_device(self.device) and self.radix_arena is not None and self.radix_arena.k_pools:
+        if (
+            is_tpu_device(self.device)
+            and self.radix_arena is not None
+            and self.radix_arena.k_pools
+            and (self.radix_arena.num_gdn_layers == 0 or bool(self.radix_arena.rec_pools))
+        ):
             t0 = time.perf_counter()
             s_max = max(self.p_max, self.b_max)
             r_max = self.r_max

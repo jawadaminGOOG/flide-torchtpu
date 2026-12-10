@@ -648,11 +648,15 @@ def paged_3span_attention_pallas(
                 vc.wait()
 
         def _update_group(g_idx, k_tile, v_tile, vis_mask):
+            # Mosaic TPU rejects fp32 contract_precision on bf16 operands even if a caller sets
+            # jax_default_matmul_precision="highest"; pin DEFAULT precision for bf16 inputs.
+            dot_prec = lax.Precision.DEFAULT if k_tile.dtype == jnp.bfloat16 else None
             scores = (
                 lax.dot_general(
                     q_ref[g_idx],
                     k_tile,
                     dimension_numbers=(((1,), (1,)), ((), ())),
+                    precision=dot_prec,
                     preferred_element_type=jnp.float32,
                 )
                 * float(scaling)
@@ -677,6 +681,7 @@ def paged_3span_attention_pallas(
                 p.astype(v_tile.dtype),
                 v_tile,
                 dimension_numbers=(((1,), (0,)), ((), ())),
+                precision=dot_prec,
                 preferred_element_type=jnp.float32,
             )
             o_scratch[g_idx] = o_prev * alpha_d + pv

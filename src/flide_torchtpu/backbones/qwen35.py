@@ -636,7 +636,7 @@ class Qwen35Tpu(_FlideBackbone):
         if self.radix_arena is None:
             self.init_radix_arena()
         arena = self.radix_arena
-        if arena is None or not arena.k_pools:
+        if arena is None or not arena.k_pools or (arena.num_gdn_layers > 0 and not arena.rec_pools):
             return None
 
         # Normalize request tuples (matching TpuRequestGraphs._stage_flat read semantics)
