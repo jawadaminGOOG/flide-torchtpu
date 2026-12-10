@@ -1153,16 +1153,51 @@ def get_tpu_gdn_tree_level_op(
     mark_dtype: str = "fp32",
     use_v3_state_indexed: bool | None = None,
     donate_pools: bool = False,
+    backend: str | None = None,
+    head_group: int | None = None,
 ) -> Callable:
-    """Register and cache a TPU `pallas.jax_op` for tree-level GDN (`donate_pools=True` for compiled graphs only)."""
+    """Register and cache a TPU `pallas.jax_op` for tree-level GDN (`donate_pools=True` for compiled graphs only).
+
+    Defaults to `flide_torchtpu`'s self-contained Mosaic Pallas kernel (`backend="pallas"`,
+    zero `vllm_torchtpu` dependency). Pass `backend="while_ref"` for the pure-JAX
+    `lax.while_loop` reference implementation, or `use_v3_state_indexed=True` to opt in
+    to an upstream `vllm_torchtpu` state-indexed v3 kernel.
+    """
+    import os
+
     snap_every, md, _ = _validate_tree_level_args(snapshot_every, mark_dtype)
-    use_v3 = (
-        bool(use_v3_state_indexed)
-        if use_v3_state_indexed is not None
-        else (has_vllm_torchtpu_gdn_state_indexed() and snap_every == 0)
-    )
-    return _get_tpu_gdn_tree_level_op(
-        n_kq, n_v, d_k, d_v, kernel_size, snap_every, md, use_v3, donate_pools=donate_pools
+    if backend is not None:
+        eff_backend = str(backend).strip().lower()
+    elif use_v3_state_indexed is True:
+        eff_backend = "v3"
+    else:
+        env_be = os.environ.get("FLIDE_TPU_GDN_TREE_BACKEND", "").strip().lower()
+        eff_backend = env_be if env_be else "pallas"
+
+    if eff_backend in ("pallas", "gdn_pallas", "native"):
+        from .gdn_pallas.wrapper import get_tpu_gdn_pallas_op
+
+        return get_tpu_gdn_pallas_op(
+            n_kq,
+            n_v,
+            d_k,
+            d_v,
+            kernel_size,
+            snapshot_every=snap_every,
+            mark_dtype=md,
+            donate_pools=donate_pools,
+            head_group=head_group,
+        )
+    if eff_backend in ("while_ref", "while", "lax_while"):
+        return _get_tpu_gdn_tree_level_op(
+            n_kq, n_v, d_k, d_v, kernel_size, snap_every, md, False, donate_pools=donate_pools
+        )
+    if eff_backend == "v3":
+        return _get_tpu_gdn_tree_level_op(
+            n_kq, n_v, d_k, d_v, kernel_size, snap_every, md, True, donate_pools=donate_pools
+        )
+    raise ValueError(
+        f"Unknown tree GDN backend {eff_backend!r}; expected 'pallas', 'while_ref', or 'v3'"
     )
 
 
@@ -1193,11 +1228,14 @@ def gdn_tree_level_step(
     out: torch.Tensor | None = None,
     v3_fn: Callable | None = None,
     tpu_op: Callable | None = None,
+    backend: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run one tree level of GDN with read-only parent slot indexing, leaf `skip_writeback`, and mid-loop snapshots.
 
     Eliminates the redundant `B_MAX=256` gather/copy by reading directly from parent slots
     in `(conv_pool, rec_pool)` and skipping state writeback for leaf segments (`skip_writeback=True`).
+    On TPU, routes to `flide_torchtpu`'s self-contained `gdn_pallas` Mosaic kernel by default
+    (pass `backend="while_ref"` for the pure-JAX `lax.while_loop` reference).
     """
     snap_every, md, _ = _validate_tree_level_args(snapshot_every, mark_dtype)
     if md == "fp32" and rec_pool.dtype != torch.float32:
@@ -1273,10 +1311,16 @@ def gdn_tree_level_step(
         is_compiling = bool(getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)())
         op = tpu_op
         if op is None:
-            use_v3 = has_vllm_torchtpu_gdn_state_indexed() and snap_every == 0
-            op = _get_tpu_gdn_tree_level_op(
-                n_kq, n_v, d_k, d_v, int(conv_weight.shape[-1]), snap_every, md, use_v3,
+            op = get_tpu_gdn_tree_level_op(
+                n_kq,
+                n_v,
+                d_k,
+                d_v,
+                int(conv_weight.shape[-1]),
+                snapshot_every=snap_every,
+                mark_dtype=md,
                 donate_pools=is_compiling,
+                backend=backend,
             )
         n_segs_t = (
             n_segs.to(device=qkv.device, dtype=torch.int32).reshape(1)

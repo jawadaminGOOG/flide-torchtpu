@@ -25,7 +25,7 @@ from ..kernels.gdn import (
     get_tpu_gdn_tree_level_op,
 )
 from ..kernels.pointwise import add_rms, gate_out, gated_rms, qk_norm_rope, rms_norm, swiglu
-from ..loader import load_qwen35_weights
+from ..loader import is_vision_enabled, load_qwen35_weights
 from ..radix_arena import (
     DUMP_MARK_IDX,
     DUMP_PAGE_IDX,
@@ -33,10 +33,25 @@ from ..radix_arena import (
     StepPlan,
     TPURadixKVArena,
     is_prefix_tree_enabled,
+    rebucket_media_keys_64_to_128,
     resolve_session_mark_dtype,
+)
+from .qwen35_vision import (
+    TpuVisionTower,
+    VisionEmbeddingCache,
+    _make_media_digest,
+    mrope_positions,
+    resolve_pixels_tensor,
+    safe_multimodal_resume_cut,
+    slice_mrope_positions,
 )
 
 log = logging.getLogger("flide_torchtpu.qwen35")
+
+_TREE_P_BUCKETS: tuple[int, ...] = (16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024)
+_DEFAULT_FLAT_LADDER: tuple[int, ...] = (
+    256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 10240, 12288, 16384, 20480
+)
 
 
 try:
@@ -157,6 +172,7 @@ class Qwen35Tpu(_FlideBackbone):
         device: str = "tpu:0",
         dtype: str = "bfloat16",
         vision: bool | None = None,
+        enable_vision: bool | None = None,
         quantize: str | None = None,
         tp: tuple[int, int] | None = None,
         tp_rank: int | None = None,
@@ -178,12 +194,20 @@ class Qwen35Tpu(_FlideBackbone):
         config = transformers.AutoConfig.from_pretrained(model_dir, local_files_only=True)
         archs = getattr(config, "architectures", None) or []
         headless = "Qwen3_5Model" in archs or "Qwen3_5TextModel" in archs
+        vis_req = enable_vision if enable_vision is not None else vision
+        use_vision = is_vision_enabled(vis_req, config=config)
+
         if headless:
             arch = getattr(transformers, "Qwen3_5Model" if "Qwen3_5Model" in archs else "Qwen3_5TextModel")
             cfg = config
-            key_map, skip = [], ("mtp.", "visual.", "model.visual.")
+            key_map = []
+            skip = ("mtp.",) if use_vision else ("mtp.", "visual.", "model.visual.")
+        elif use_vision and hasattr(transformers, "Qwen3_5ForConditionalGeneration"):
+            arch = getattr(transformers, "Qwen3_5ForConditionalGeneration")
+            cfg = config
+            key_map = []
+            skip = ("mtp.",)
         else:
-            # Load text decoder only (skip vision tower to save HBM on TPU)
             arch = getattr(transformers, "Qwen3_5ForCausalLM")
             cfg = config.get_text_config() if hasattr(config, "get_text_config") else config
             key_map = [(r"^model\.language_model\.", "model.")]
@@ -232,6 +256,7 @@ class Qwen35Tpu(_FlideBackbone):
             tp=tp,
             tp_group=tp_group,
             sharded_embed=shard_embed,
+            enable_vision=use_vision,
             **options,
         )
 
@@ -254,6 +279,8 @@ class Qwen35Tpu(_FlideBackbone):
         batch_invariant: bool = False,
         radix_budget_bytes: int | None = None,
         radix_max_pages: int | None = None,
+        vision_tower: TpuVisionTower | None = None,
+        enable_vision: bool | None = None,
         **_,
     ):
         self.causal_lm = causal_lm
@@ -286,6 +313,15 @@ class Qwen35Tpu(_FlideBackbone):
             )
         self.fp8 = False
         self._graphs = None
+        if vision_tower is not None:
+            self.vision_tower: TpuVisionTower | None = vision_tower
+        elif self.vlm is not None and is_vision_enabled(enable_vision):
+            self.vision_tower = TpuVisionTower.from_hf_visual(self.vlm.visual)
+        else:
+            self.vision_tower = None
+        self.vision_embedding_cache: VisionEmbeddingCache = (
+            self.vision_tower.embedding_cache if self.vision_tower is not None else VisionEmbeddingCache()
+        )
         flide_batch_inv = False
         flide_exp_tree = False
         flide_mark_dtype: str | None = None
@@ -429,6 +465,94 @@ class Qwen35Tpu(_FlideBackbone):
             raise ValueError("this checkpoint has no output head")
         return head.weight, getattr(head, "bias", None)
 
+    def _vision_kinds(self) -> tuple[tuple[str, str, int], ...]:
+        cfg = self.vlm.config if self.vlm is not None else self.config
+        img_tok = int(getattr(cfg, "image_token_id", 151655))
+        vid_tok = int(getattr(cfg, "video_token_id", 151656))
+        return (
+            ("pixel_values", "image_grid_thw", img_tok),
+            ("pixel_values_videos", "video_grid_thw", vid_tok),
+        )
+
+    def vision_token_ids(self) -> set[int]:
+        """Placeholder token IDs replaced by vision tower embeddings."""
+        return {tok for _, _, tok in self._vision_kinds()}
+
+    @staticmethod
+    def _carries_vision(v: dict[str, Any], pix: str) -> bool:
+        return (
+            v.get(pix) is not None
+            or v.get(pix + "_u8") is not None
+            or (pix == "pixel_values" and v.get("pixel_images_u8") is not None)
+        )
+
+    def vision_positions(self, ids: list[int], vision: dict[str, Any]) -> tuple[torch.Tensor, int]:
+        """Compute `[3, P]` M-RoPE positions and post-prefix offset for a multimodal prefix."""
+        merge = (
+            self.vision_tower.spatial_merge_size
+            if self.vision_tower is not None
+            else int(getattr(getattr(self.vlm, "config", None), "vision_config", None).spatial_merge_size)
+            if (self.vlm is not None and getattr(getattr(self.vlm, "config", None), "vision_config", None) is not None)
+            else 2
+        )
+        types = vision.get("mm_token_type_ids")
+        if types is not None:
+            types_arr = np.asarray(types).reshape(-1)
+        else:
+            img_tok, vid_tok = self._vision_kinds()[0][2], self._vision_kinds()[1][2]
+            ids_arr = np.asarray(ids, dtype=np.int64)
+            types_arr = np.where(ids_arr == img_tok, 1, np.where(ids_arr == vid_tok, 2, 0))
+        return mrope_positions(types_arr, vision.get("image_grid_thw"), vision.get("video_grid_thw"), merge)
+
+    @torch.inference_mode()
+    def encode_vision(
+        self,
+        ids: torch.Tensor,
+        h: torch.Tensor,
+        visions: list[dict[str, Any]],
+        *,
+        host_ids: Sequence[int] | None = None,
+    ) -> torch.Tensor:
+        """Replace image/video placeholder embeddings in `h` using `self.vision_tower` + `VisionEmbeddingCache`."""
+        if self.vision_tower is None:
+            raise ValueError("this Qwen35Tpu backbone was loaded without a vision tower")
+        out_h = h
+        for pix, grid_key, token_id in self._vision_kinds():
+            items = [v for v in visions if self._carries_vision(v, pix)]
+            if not items:
+                continue
+            feat_parts: list[torch.Tensor] = []
+            for v in items:
+                pv = resolve_pixels_tensor(v, pix, self.vision_tower.device)
+                gr = torch.as_tensor(v[grid_key], dtype=torch.long)
+                digests = v.get("media_digests")
+                emb = self.vision_tower.encode_images_cached(pv, gr, media_digests=digests)
+                feat_parts.append(emb.to(device=out_h.device, dtype=out_h.dtype))
+            feats = torch.cat(feat_parts, dim=0)
+            mask = ids == token_id
+            n_ph = list(host_ids).count(token_id) if host_ids is not None else int(mask.sum().item())
+            if n_ph != feats.shape[0]:
+                raise ValueError(f"{n_ph} placeholder tokens for {feats.shape[0]} vision features")
+            out_h = out_h.masked_scatter(mask[:, None], feats)
+        return out_h
+
+    def max_safe_flat_tokens(self) -> int | None:
+        """Return a VMEM-safe per-round flat token cap for high-head-count models (e.g. 48-head 27B)."""
+        env_cap = os.environ.get("FLIDE_TPU_MAX_FLAT_TOKENS", "").strip()
+        if env_cap:
+            val = int(env_cap)
+            if val < 1:
+                raise ValueError(f"FLIDE_TPU_MAX_FLAT_TOKENS must be >= 1, got {val}")
+            return val
+        if not is_tpu_device(self.device):
+            return None
+        gdn_layers = [w for lt, w in zip(self.layer_types, self._w) if lt == "linear_attention"]
+        if gdn_layers:
+            _, n_v, _, _, _, _ = gdn_layers[0]["gdn_dims"]
+            if int(n_v) >= 48:
+                return 8192
+        return None
+
     def init_radix_arena(
         self,
         *,
@@ -512,7 +636,10 @@ class Qwen35Tpu(_FlideBackbone):
 
     @staticmethod
     def _select_tree_p_bucket(n_pages: int) -> int:
-        p = 16
+        for p in _TREE_P_BUCKETS:
+            if p >= n_pages:
+                return p
+        p = _TREE_P_BUCKETS[-1]
         while p < n_pages:
             p *= 2
         return p
@@ -531,22 +658,33 @@ class Qwen35Tpu(_FlideBackbone):
         lvl_write_idx: torch.Tensor,  # [4, S_MAX] int32
         lvl_skip_wb: torch.Tensor,    # [4, S_MAX] bool
         reads: torch.Tensor,          # [R_MAX] int32
+        *,
+        inputs_embeds: torch.Tensor | None = None,
+        pos3: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Pure-tensor static-bucket compiled body for 3-level prefix-tree execution over `self.radix_arena`."""
         arena = self.radix_arena
         assert arena is not None
-        T_bucket = ids.shape[0]
+        T_bucket = inputs_embeds.shape[0] if inputs_embeds is not None else ids.shape[0]
         kv_write_long = kv_write_idx.long()
         is_compiling = bool(getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)())
 
-        h = self.lm.embed_tokens(ids.long())
-        pos3 = pos.long().view(1, 1, T_bucket).expand(3, 1, T_bucket)
-        cos, sin = self.lm.rotary_emb(h.unsqueeze(0), pos3)
+        h = inputs_embeds if inputs_embeds is not None else self.lm.embed_tokens(ids.long())
+        if pos3 is not None:
+            rope_pos3 = pos3.long().view(3, 1, T_bucket)
+        else:
+            rope_pos3 = pos.long().view(1, 1, T_bucket).expand(3, 1, T_bucket)
+        cos, sin = self.lm.rotary_emb(h.unsqueeze(0), rope_pos3)
         cos, sin = cos[0], sin[0]
 
         x = rms_norm(h, self.layers[0].input_layernorm.weight, self.layers[0].input_layernorm.eps)
         attn_idx = 0
         gdn_idx = 0
+        active_levels = (
+            range(4)
+            if is_compiling
+            else [lv for lv in range(4) if int(lvl_n_segs[lv].item()) > 0]
+        )
         for i in range(self.num_layers):
             layer = self.layers[i]
             w = self._w[i]
@@ -563,7 +701,7 @@ class Qwen35Tpu(_FlideBackbone):
                 rp = arena.rec_pools[gdn_idx]
                 gdn_op = w.get("gdn_tree_op_compiled") if is_compiling else w.get("gdn_tree_op")
                 o = torch.zeros(T_bucket, n_v, d_v, dtype=qkv.dtype, device=qkv.device)
-                for lv in range(4):
+                for lv in active_levels:
                     o, cp, rp = gdn_tree_level_step(
                         qkv, b, a, w["conv_w"], w["conv_b"], w["A_log"], w["dt_bias"],
                         cp, rp,
@@ -614,18 +752,140 @@ class Qwen35Tpu(_FlideBackbone):
         h_reads = h.index_select(0, reads.long())
         return rms_norm(h_reads, self.lm.norm.weight, self.lm.norm.eps)
 
+    @staticmethod
+    def _find_contiguous_spans(tokens: Sequence[int], target_id: int) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        in_span = False
+        start = 0
+        for idx, tok in enumerate(tokens):
+            if tok == target_id:
+                if not in_span:
+                    start = idx
+                    in_span = True
+            elif in_span:
+                spans.append((start, idx))
+                in_span = False
+        if in_span:
+            spans.append((start, len(tokens)))
+        return spans
+
+    def _derive_auto_media_keys_128(
+        self,
+        prefix: Sequence[int],
+        vision_dict: dict[str, Any],
+    ) -> tuple[bytes | None, ...]:
+        """Derive per-128-token block salts from vision spans + image digests when caller omitted `media_keys`."""
+        import hashlib
+
+        n_pages = len(prefix) // TPU_PAGE
+        if n_pages == 0:
+            return ()
+        per_page: list[list[bytes]] = [[] for _ in range(n_pages)]
+        for pix, grid_key, tok_id in self._vision_kinds():
+            if not self._carries_vision(vision_dict, pix):
+                continue
+            spans = self._find_contiguous_spans(prefix, tok_id)
+            if not spans:
+                continue
+            grid = torch.as_tensor(vision_dict[grid_key], dtype=torch.long)
+            digests = vision_dict.get("media_digests")
+            px_all = None
+            p_off = 0
+            for idx, (lo, hi) in enumerate(spans):
+                if idx >= grid.shape[0]:
+                    break
+                t_i, h_i, w_i = (int(v) for v in grid[idx].tolist())
+                pc = t_i * h_i * w_i
+                if digests is not None and idx < len(digests) and digests[idx] is not None:
+                    d_bytes = bytes(digests[idx])
+                else:
+                    if px_all is None:
+                        px_all = resolve_pixels_tensor(vision_dict, pix, torch.device("cpu"))
+                    d_bytes = _make_media_digest(px_all[p_off : p_off + pc], grid[idx : idx + 1])
+                p_off += pc
+                b0 = lo // TPU_PAGE
+                b1 = min((hi - 1) // TPU_PAGE + 1, n_pages)
+                for b in range(b0, b1):
+                    per_page[b].append(d_bytes)
+
+        out: list[bytes | None] = []
+        for items in per_page:
+            if not items:
+                out.append(None)
+            elif len(items) == 1:
+                out.append(items[0])
+            else:
+                h = hashlib.blake2b(digest_size=16)
+                for it in items:
+                    h.update(it)
+                out.append(h.digest())
+        return tuple(out)
+
+    def _scatter_segment_vision_embeds(
+        self,
+        h_emb: torch.Tensor,
+        tok_start: int,
+        seg_pos_start: int,
+        seg_len: int,
+        prefix: Sequence[int],
+        vision_dict: dict[str, Any],
+    ) -> None:
+        """Write cached or freshly computed vision embeddings (with mid-image tail slicing) into `h_emb`."""
+        if self.vision_tower is None or seg_len <= 0:
+            return
+        seg_pos_end = seg_pos_start + seg_len
+        for pix, grid_key, tok_id in self._vision_kinds():
+            if not self._carries_vision(vision_dict, pix):
+                continue
+            spans = self._find_contiguous_spans(prefix, tok_id)
+            if not spans:
+                continue
+            grid = torch.as_tensor(vision_dict[grid_key], dtype=torch.long)
+            digests = vision_dict.get("media_digests")
+            px_all = None
+            p_off = 0
+            for idx, (lo, hi) in enumerate(spans):
+                if idx >= grid.shape[0]:
+                    break
+                t_i, h_i, w_i = (int(v) for v in grid[idx].tolist())
+                pc = t_i * h_i * w_i
+                ov_lo = max(seg_pos_start, lo)
+                ov_hi = min(seg_pos_end, hi)
+                if ov_lo < ov_hi:
+                    if px_all is None:
+                        px_all = resolve_pixels_tensor(vision_dict, pix, self.vision_tower.device)
+                    d_i = digests[idx] if (digests is not None and idx < len(digests)) else None
+                    emb_slice = self.vision_tower.encode_images_cached(
+                        px_all[p_off : p_off + pc],
+                        grid[idx : idx + 1],
+                        media_digests=[d_i],
+                        row_slices=[(ov_lo - lo, ov_hi - lo)],
+                    )
+                    dst_s = tok_start + (ov_lo - seg_pos_start)
+                    dst_e = tok_start + (ov_hi - seg_pos_start)
+                    h_emb[dst_s:dst_e].copy_(emb_slice.to(device=h_emb.device, dtype=h_emb.dtype))
+                p_off += pc
+
     @torch.inference_mode()
     def forward_tree(
         self,
         reqs: list,
         *,
-        flat_ladder: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384, 20480),
+        flat_ladder: tuple[int, ...] = _DEFAULT_FLAT_LADDER,
         s_max: int = 256,
         r_max: int = 1024,
         step_fn: Any = None,
+        media_step_fn: Any = None,
+        vision: Sequence[dict[str, Any] | None] | None = None,
+        positions: Sequence[Any] | None = None,
+        media_keys: Sequence[Any] | None = None,
+        media_key_page_size: int = 64,
     ) -> torch.Tensor | None:
         """Live 3-level prefix-tree execution using `TPURadixKVArena`, `paged_3span_attention`, and `gdn_tree_level_step`.
 
+        Supports both pure text requests and multimodal requests (`vision` + M-RoPE `pos3` +
+        `media_keys` re-bucketed from Flide's 64-token pages to `TPU_PAGE=128` + `VisionEmbeddingCache`
+        with mid-image tail slicing).
         Pads all device tensors to static `(T_bucket, P_bucket, S_MAX, R_MAX)` buckets so TPU
         execution runs through a compiled XLA graph without per-request recompilation.
         Returns `None` to fall back cleanly to flat graphs when requests are non-causal,
@@ -639,14 +899,54 @@ class Qwen35Tpu(_FlideBackbone):
         if arena is None or not arena.k_pools or (arena.num_gdn_layers > 0 and not arena.rec_pools):
             return None
 
-        # Normalize request tuples (matching TpuRequestGraphs._stage_flat read semantics)
+        # Normalize request tuples and extract optional multimodal metadata (vision, pos3, offset, media_keys)
         norm_items: list[tuple[list[int], list[list[int]], list[tuple[int, ...]] | None, tuple[int, ...] | None]] = []
-        for req in reqs:
+        req_vision_list: list[dict[str, Any] | None] = []
+        req_pos3_list: list[torch.Tensor | None] = []
+        req_offset_list: list[int] = []
+        req_mk128_list: list[tuple[bytes | None, ...] | None] = []
+        req_img_spans_list: list[list[tuple[int, int]]] = []
+        vis_tok_ids = self.vision_token_ids()
+
+        for j, req in enumerate(reqs):
             if len(req) > 3 and req[3]:  # Non-causal block / prefix bidirectional attention
                 return None
             pre = list(req[0])
             sufs = [list(s) for s in req[1]]
             spots = req[4] if len(req) > 4 else None
+
+            # Parse req[2] vision payload: None | dict | (vision_dict, pos3, offset[, media_keys])
+            v_dict: dict[str, Any] | None = None
+            v_pos3: Any = None
+            v_off: int = 0
+            v_mk: Any = None
+            raw_m = req[2] if len(req) > 2 else None
+            if isinstance(raw_m, tuple) and len(raw_m) >= 3:
+                v_dict, v_pos3, v_off = raw_m[0], raw_m[1], int(raw_m[2] or 0)
+                if len(raw_m) >= 4:
+                    v_mk = raw_m[3]
+            elif isinstance(raw_m, dict):
+                v_dict = raw_m
+                v_pos3 = raw_m.get("positions")
+                v_off = int(raw_m.get("offset", 0) or 0)
+                v_mk = raw_m.get("media_keys")
+
+            if vision is not None and j < len(vision) and vision[j] is not None:
+                v_dict = vision[j]
+            if positions is not None and j < len(positions) and positions[j] is not None:
+                p_arg = positions[j]
+                if isinstance(p_arg, tuple) and len(p_arg) == 2:
+                    v_pos3, v_off = p_arg[0], int(p_arg[1] or 0)
+                else:
+                    v_pos3 = p_arg
+            if media_keys is not None and j < len(media_keys) and media_keys[j] is not None:
+                v_mk = media_keys[j]
+            elif v_mk is None and isinstance(v_dict, dict) and v_dict.get("media_keys") is not None:
+                v_mk = v_dict.get("media_keys")
+
+            if v_dict is not None and self.vision_tower is None:
+                return None
+
             if len(sufs) == 0:
                 if len(pre) == 0:
                     return None
@@ -668,6 +968,13 @@ class Qwen35Tpu(_FlideBackbone):
                         comb = pre + sufs[0]
                         if len(comb) == 0:
                             return None
+                        if v_pos3 is not None:
+                            p_t = torch.as_tensor(v_pos3, dtype=torch.long).reshape(3, len(pre))
+                            tail_p = torch.arange(
+                                len(pre) + v_off, len(pre) + v_off + len(sufs[0]), dtype=torch.long
+                            ).expand(3, -1)
+                            v_pos3 = torch.cat([p_t, tail_p], dim=1)
+                        pre = comb
                         norm_items.append((comb, [], None, tuple(flat_spots)))
             else:
                 if spots is not None:
@@ -675,6 +982,42 @@ class Qwen35Tpu(_FlideBackbone):
                 else:
                     b_spots = [((len(s) - 1,) if len(s) > 0 else (0,)) for s in sufs]
                 norm_items.append((pre, sufs, b_spots, None))
+
+            eff_pre = norm_items[-1][0]
+            if v_dict is not None and v_pos3 is None:
+                v_pos3, v_off = self.vision_positions(eff_pre, v_dict)
+            pos3_t = (
+                torch.as_tensor(v_pos3, dtype=torch.long).reshape(3, len(eff_pre))
+                if v_pos3 is not None
+                else None
+            )
+            n_full_128 = len(eff_pre) // TPU_PAGE
+            if v_mk is not None:
+                if media_key_page_size == 64:
+                    mk_128: tuple[bytes | None, ...] | None = rebucket_media_keys_64_to_128(v_mk, n_full_128)
+                elif isinstance(v_mk, dict):
+                    mk_128 = tuple(v_mk.get(p) for p in range(n_full_128))
+                else:
+                    mk_seq = list(v_mk)
+                    mk_128 = tuple(mk_seq[p] if p < len(mk_seq) else None for p in range(n_full_128))
+            elif v_dict is not None:
+                mk_128 = self._derive_auto_media_keys_128(eff_pre, v_dict)
+            else:
+                mk_128 = None
+
+            spans_all: list[tuple[int, int]] = []
+            if v_dict is not None:
+                for tok_id in sorted(vis_tok_ids):
+                    spans_all.extend(self._find_contiguous_spans(eff_pre, tok_id))
+                spans_all.sort()
+
+            req_vision_list.append(v_dict)
+            req_pos3_list.append(pos3_t)
+            req_offset_list.append(int(v_off))
+            req_mk128_list.append(mk_128)
+            req_img_spans_list.append(spans_all)
+
+        has_multimodal = any(v is not None or p is not None for v, p in zip(req_vision_list, req_pos3_list))
 
         step_id = arena.step_id + 1
         trans_pages: list[int] = []
@@ -690,8 +1033,9 @@ class Qwen35Tpu(_FlideBackbone):
             align_end_list: list[int] = []
             pinned_nids: set[int] = set()
 
-            for pre, sufs, _, p_spots in norm_items:
-                m = arena.match_and_pin(pre, step_id=step_id)
+            for j, (pre, sufs, _, p_spots) in enumerate(norm_items):
+                mk_j = req_mk128_list[j]
+                m = arena.match_and_pin(pre, media_keys=mk_j, step_id=step_id)
                 pinned_nids.update(m.node_ids)
                 if has_gdn:
                     if m.mark_slot > 0 and m.mark_token_pos > 0:
@@ -702,6 +1046,30 @@ class Qwen35Tpu(_FlideBackbone):
                         r_pos, r_pages, r_mark = 0, (), DUMP_MARK_IDX
                 else:
                     r_pos, r_pages, r_mark = m.matched_tokens, m.matched_pages, DUMP_MARK_IDX
+
+                # Resolve mid-image resume cuts safely (slice tail from VisionEmbeddingCache or roll back)
+                if req_vision_list[j] is not None and r_pos > 0 and req_img_spans_list[j]:
+                    cut_pos, _ = safe_multimodal_resume_cut(
+                        r_pos,
+                        req_img_spans_list[j],
+                        has_vit_cache=(self.vision_tower is not None),
+                        page_size=TPU_PAGE,
+                    )
+                    if cut_pos < r_pos:
+                        r_pos = cut_pos
+                        r_pages = r_pages[: r_pos // TPU_PAGE]
+                        if has_gdn:
+                            if r_pos == 0:
+                                r_mark = DUMP_MARK_IDX
+                            else:
+                                mk_sub = None if mk_j is None else mk_j[: r_pos // TPU_PAGE]
+                                m_sub = arena.match(pre[:r_pos], media_keys=mk_sub)
+                                if m_sub.mark_slot > 0 and m_sub.mark_token_pos > 0:
+                                    r_pos = m_sub.mark_token_pos
+                                    r_pages = m_sub.matched_pages[: r_pos // TPU_PAGE]
+                                    r_mark = m_sub.mark_slot
+                                else:
+                                    r_pos, r_pages, r_mark = 0, (), DUMP_MARK_IDX
 
                 # Ensure every requested read position stays in the live stream
                 if not sufs and p_spots is not None:
@@ -723,7 +1091,9 @@ class Qwen35Tpu(_FlideBackbone):
                 a_end = align_end_list[j]
                 if a_end > r_pos:
                     first_blk = tuple(pre[r_pos : r_pos + TPU_PAGE])
-                    bkey = (resume_pages_list[j], resume_mark_list[j], first_blk)
+                    mk_j = req_mk128_list[j]
+                    first_mk = None if mk_j is None else mk_j[r_pos // TPU_PAGE]
+                    bkey = (resume_pages_list[j], resume_mark_list[j], first_blk, first_mk)
                     l0_buckets.setdefault(bkey, []).append(j)
 
             # Level 0 segments: shared aligned roots across >=2 requests in the same batch
@@ -736,24 +1106,33 @@ class Qwen35Tpu(_FlideBackbone):
             for members in l0_buckets.values():
                 if len(members) < 2:
                     continue
-                r_pos = resume_pos_list[members[0]]
+                rep = members[0]
+                r_pos = resume_pos_list[rep]
                 min_blks = min((align_end_list[j] - r_pos) // TPU_PAGE for j in members)
                 lcp_blks = 1
-                ref_pre = norm_items[members[0]][0]
+                ref_pre = norm_items[rep][0]
+                ref_mk = req_mk128_list[rep]
                 while lcp_blks < min_blks:
+                    blk_idx = r_pos // TPU_PAGE + lcp_blks
                     s0 = r_pos + lcp_blks * TPU_PAGE
                     s1 = s0 + TPU_PAGE
                     blk = ref_pre[s0:s1]
-                    if all(norm_items[j][0][s0:s1] == blk for j in members[1:]):
+                    ref_blk_mk = None if ref_mk is None else ref_mk[blk_idx]
+                    if all(
+                        norm_items[j][0][s0:s1] == blk
+                        and ((None if req_mk128_list[j] is None else req_mk128_list[j][blk_idx]) == ref_blk_mk)
+                        for j in members[1:]
+                    ):
                         lcp_blks += 1
                     else:
                         break
                 root_end = r_pos + lcp_blks * TPU_PAGE
                 root_full = ref_pre[:root_end]
-                ins = arena.insert(root_full, save_terminal_mark=has_gdn)
+                mk_root = None if ref_mk is None else ref_mk[: root_end // TPU_PAGE]
+                ins = arena.insert(root_full, media_keys=mk_root, save_terminal_mark=has_gdn)
                 if ins.new_page_ids or ins.mark_slots:
                     did_insert_unwritten = True
-                m_pin = arena.match_and_pin(root_full, step_id=step_id)
+                m_pin = arena.match_and_pin(root_full, media_keys=mk_root, step_id=step_id)
                 pinned_nids.update(m_pin.node_ids)
                 root_pages = ins.page_ids[r_pos // TPU_PAGE :]
                 eff_mark = (ins.mark_slots[-1] if ins.mark_slots else m_pin.mark_slot) if has_gdn else DUMP_MARK_IDX
@@ -761,12 +1140,13 @@ class Qwen35Tpu(_FlideBackbone):
                 write_mark = ins.mark_slots[-1] if (has_gdn and ins.mark_slots) else DUMP_MARK_IDX
                 seg_idx = len(l0_segs)
                 l0_segs.append({
+                    "req_idx": rep,
                     "tokens": ref_pre[r_pos:root_end],
                     "pos_start": r_pos,
-                    "cached_pages": resume_pages_list[members[0]],
+                    "cached_pages": resume_pages_list[rep],
                     "pages": root_pages,
                     "new_pages": set(ins.new_page_ids),
-                    "read_mark": resume_mark_list[members[0]],
+                    "read_mark": resume_mark_list[rep],
                     "write_mark": write_mark,
                     "eff_mark": eff_mark,
                 })
@@ -789,7 +1169,9 @@ class Qwen35Tpu(_FlideBackbone):
                 if a_end <= s_pos:
                     continue
                 tail_toks = tuple(pre[s_pos:a_end])
-                dkey = (req_l1_parent_pages[j], req_l1_parent_mark[j], tail_toks)
+                mk_j = req_mk128_list[j]
+                tail_mk = None if mk_j is None else mk_j[s_pos // TPU_PAGE : a_end // TPU_PAGE]
+                dkey = (req_l1_parent_pages[j], req_l1_parent_mark[j], tail_toks, tail_mk)
                 if dkey in l1_dedup:
                     seg_idx = l1_dedup[dkey]
                     req_l1_idx[j] = seg_idx
@@ -798,10 +1180,11 @@ class Qwen35Tpu(_FlideBackbone):
                     req_post_aligned_mark[j] = seg["eff_mark"]
                     continue
                 full_aligned = pre[:a_end]
-                ins = arena.insert(full_aligned, save_terminal_mark=has_gdn)
+                mk_aligned = None if mk_j is None else mk_j[: a_end // TPU_PAGE]
+                ins = arena.insert(full_aligned, media_keys=mk_aligned, save_terminal_mark=has_gdn)
                 if ins.new_page_ids or ins.mark_slots:
                     did_insert_unwritten = True
-                m_pin = arena.match_and_pin(full_aligned, step_id=step_id)
+                m_pin = arena.match_and_pin(full_aligned, media_keys=mk_aligned, step_id=step_id)
                 pinned_nids.update(m_pin.node_ids)
                 l1_pages = ins.page_ids[s_pos // TPU_PAGE :]
                 eff_mark = (ins.mark_slots[-1] if ins.mark_slots else m_pin.mark_slot) if has_gdn else DUMP_MARK_IDX
@@ -809,6 +1192,7 @@ class Qwen35Tpu(_FlideBackbone):
                 seg_idx = len(l1_segs)
                 l1_dedup[dkey] = seg_idx
                 l1_segs.append({
+                    "req_idx": j,
                     "tokens": pre[s_pos:a_end],
                     "pos_start": s_pos,
                     "l0_idx": req_l0_idx[j],
@@ -1015,6 +1399,22 @@ class Qwen35Tpu(_FlideBackbone):
                     p_i += 1
 
             at = 0
+            pos3_np = np.zeros((3, T_bucket), dtype=np.int32) if has_multimodal else None
+            prefix_vis_tasks: list[tuple[int, int, int, int]] = []  # (tok_s, pos_s, seg_len, rep_req)
+
+            def _fill_pos3_prefix(tok_s: int, pos_s: int, n_tok: int, rep_req: int) -> None:
+                if pos3_np is None:
+                    return
+                rp3 = req_pos3_list[rep_req]
+                if rp3 is not None:
+                    pos3_np[:, tok_s : tok_s + n_tok] = (
+                        slice_mrope_positions(rp3, pos_s, pos_s + n_tok).cpu().numpy().astype(np.int32)
+                    )
+                else:
+                    pos3_np[:, tok_s : tok_s + n_tok] = pos_s + np.arange(n_tok, dtype=np.int32)[None, :]
+                if req_vision_list[rep_req] is not None:
+                    prefix_vis_tasks.append((tok_s, pos_s, n_tok, rep_req))
+
             l0_tok_ranges: list[tuple[int, int]] = []
             if l0_segs:
                 lvl_cu_np[0, 0] = at
@@ -1024,6 +1424,7 @@ class Qwen35Tpu(_FlideBackbone):
                     ar = np.arange(n, dtype=np.int32)
                     ids_np[at : at + n] = toks
                     pos_np[at : at + n] = seg["pos_start"] + ar
+                    _fill_pos3_prefix(at, seg["pos_start"], n, seg["req_idx"])
                     ranges_np[0, at : at + n] = seg["kv_c_start"]
                     ranges_np[1, at : at + n] = seg["kv_r_start"] + ar + 1
                     _fill_aligned_kv_idx(at, seg["pages"], seg["new_pages"])
@@ -1046,6 +1447,7 @@ class Qwen35Tpu(_FlideBackbone):
                     ar = np.arange(n, dtype=np.int32)
                     ids_np[at : at + n] = toks
                     pos_np[at : at + n] = seg["pos_start"] + ar
+                    _fill_pos3_prefix(at, seg["pos_start"], n, seg["req_idx"])
                     if seg["l0_idx"] is not None:
                         s0_lo, s0_hi = l0_span0[seg["l0_idx"]]
                     elif seg["cached_pages"]:
@@ -1076,6 +1478,7 @@ class Qwen35Tpu(_FlideBackbone):
                     ar = np.arange(n, dtype=np.int32)
                     ids_np[at : at + n] = toks
                     pos_np[at : at + n] = seg["pos_start"] + ar
+                    _fill_pos3_prefix(at, seg["pos_start"], n, seg["req_idx"])
                     s0_lo, s0_hi = seg["span0"]
                     ranges_np[0, at : at + n] = s0_lo
                     ranges_np[1, at : at + n] = s0_hi
@@ -1101,6 +1504,9 @@ class Qwen35Tpu(_FlideBackbone):
                     ar = np.arange(n, dtype=np.int32)
                     ids_np[at : at + n] = toks
                     pos_np[at : at + n] = seg["pos_start"] + ar
+                    if pos3_np is not None:
+                        b_off = req_offset_list[seg["req_idx"]]
+                        pos3_np[:, at : at + n] = (seg["pos_start"] + b_off + ar)[None, :]
                     s0_lo, s0_hi = seg["span0"]
                     s1_lo, s1_hi = seg["span1"]
                     ranges_np[0, at : at + n] = s0_lo
@@ -1121,6 +1527,26 @@ class Qwen35Tpu(_FlideBackbone):
                 lvl_n_np[3, 0] = len(l3_segs)
 
             assert at == T_live
+
+            # Compact non-empty tree levels into leading rows 0..n_active_lvls-1 (preserves topological order)
+            active_lv_ids = [lv for lv in range(4) if lvl_n_np[lv, 0] > 0]
+            if len(active_lv_ids) < 4 and active_lv_ids != list(range(len(active_lv_ids))):
+                c_cu = np.zeros_like(lvl_cu_np)
+                c_lens = np.zeros_like(lvl_lens_np)
+                c_n = np.zeros_like(lvl_n_np)
+                c_r = np.zeros_like(lvl_r_np)
+                c_w = np.zeros_like(lvl_w_np)
+                c_skip = np.ones_like(lvl_skip_np)
+                for dst_lv, src_lv in enumerate(active_lv_ids):
+                    c_cu[dst_lv] = lvl_cu_np[src_lv]
+                    c_lens[dst_lv] = lvl_lens_np[src_lv]
+                    c_n[dst_lv] = lvl_n_np[src_lv]
+                    c_r[dst_lv] = lvl_r_np[src_lv]
+                    c_w[dst_lv] = lvl_w_np[src_lv]
+                    c_skip[dst_lv] = lvl_skip_np[src_lv]
+                lvl_cu_np, lvl_lens_np, lvl_n_np, lvl_r_np, lvl_w_np, lvl_skip_np = (
+                    c_cu, c_lens, c_n, c_r, c_w, c_skip,
+                )
 
             def _pre_pos_to_live_tok(req_j: int, p_pos: int) -> int:
                 a_end = align_end_list[req_j]
@@ -1162,23 +1588,49 @@ class Qwen35Tpu(_FlideBackbone):
 
             self._last_tree_bucket = (T_bucket, P_bucket, s_max, r_max)
             self._last_tree_kv_written_pages = {int(v // TPU_PAGE) for v in kv_write_np.tolist() if v >= TPU_PAGE}
+            self._last_tree_active_levels = len(active_lv_ids)
 
             dev = self.device
-            exec_fn = step_fn if step_fn is not None else self.forward_tree_tensors
-            out_all = exec_fn(
-                torch.from_numpy(ids_np).to(dev),
-                torch.from_numpy(pos_np).to(dev),
-                torch.from_numpy(ranges_np).to(dev),
-                torch.from_numpy(pt_np).to(dev),
-                torch.from_numpy(kv_write_np).to(dev),
-                torch.from_numpy(lvl_cu_np).to(dev),
-                torch.from_numpy(lvl_lens_np).to(dev),
-                torch.from_numpy(lvl_n_np).to(dev),
-                torch.from_numpy(lvl_r_np).to(dev),
-                torch.from_numpy(lvl_w_np).to(dev),
-                torch.from_numpy(lvl_skip_np).to(dev),
-                torch.from_numpy(reads_np).to(dev),
-            )
+            ids_t = torch.from_numpy(ids_np).to(dev)
+            pos_t = torch.from_numpy(pos_np).to(dev)
+            ranges_t = torch.from_numpy(ranges_np).to(dev)
+            pt_t = torch.from_numpy(pt_np).to(dev)
+            kv_write_t = torch.from_numpy(kv_write_np).to(dev)
+            lvl_cu_t = torch.from_numpy(lvl_cu_np).to(dev)
+            lvl_lens_t = torch.from_numpy(lvl_lens_np).to(dev)
+            lvl_n_t = torch.from_numpy(lvl_n_np).to(dev)
+            lvl_r_t = torch.from_numpy(lvl_r_np).to(dev)
+            lvl_w_t = torch.from_numpy(lvl_w_np).to(dev)
+            lvl_skip_t = torch.from_numpy(lvl_skip_np).to(dev)
+            reads_t = torch.from_numpy(reads_np).to(dev)
+
+            if has_multimodal:
+                assert pos3_np is not None
+                h_emb = self.lm.embed_tokens(ids_t.long()).clone()
+                for tok_s, pos_s, seg_len, rep_req in prefix_vis_tasks:
+                    v_d = req_vision_list[rep_req]
+                    if v_d is not None:
+                        self._scatter_segment_vision_embeds(
+                            h_emb, tok_s, pos_s, seg_len, norm_items[rep_req][0], v_d
+                        )
+                pos3_t = torch.from_numpy(pos3_np).to(dev)
+                if media_step_fn is not None:
+                    out_all = media_step_fn(
+                        h_emb, pos3_t, ranges_t, pt_t, kv_write_t,
+                        lvl_cu_t, lvl_lens_t, lvl_n_t, lvl_r_t, lvl_w_t, lvl_skip_t, reads_t,
+                    )
+                else:
+                    out_all = self.forward_tree_tensors(
+                        ids_t, pos_t, ranges_t, pt_t, kv_write_t,
+                        lvl_cu_t, lvl_lens_t, lvl_n_t, lvl_r_t, lvl_w_t, lvl_skip_t, reads_t,
+                        inputs_embeds=h_emb, pos3=pos3_t,
+                    )
+            else:
+                exec_fn = step_fn if step_fn is not None else self.forward_tree_tensors
+                out_all = exec_fn(
+                    ids_t, pos_t, ranges_t, pt_t, kv_write_t,
+                    lvl_cu_t, lvl_lens_t, lvl_n_t, lvl_r_t, lvl_w_t, lvl_skip_t, reads_t,
+                )
             did_insert_unwritten = False
             return out_all[:n_reads]
         except MemoryError:
@@ -1214,14 +1666,19 @@ class Qwen35Tpu(_FlideBackbone):
         n_branches: torch.Tensor,   # [1] int32
         reads: torch.Tensor,        # [R_MAX] int32
         *,
+        inputs_embeds: torch.Tensor | None = None,
+        pos3: torch.Tensor | None = None,
         stop_layer: int | None = None,
         return_all_layers: dict[int | None, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Pure-tensor compiled body for a flat multi-request stream of static length T."""
-        T = ids.shape[0]
-        h = self.lm.embed_tokens(ids.long())
-        pos3 = pos.long().view(1, 1, T).expand(3, 1, T)
-        cos, sin = self.lm.rotary_emb(h.unsqueeze(0), pos3)
+        T = inputs_embeds.shape[0] if inputs_embeds is not None else ids.shape[0]
+        h = inputs_embeds if inputs_embeds is not None else self.lm.embed_tokens(ids.long())
+        if pos3 is not None:
+            rope_pos3 = pos3.long().view(3, 1, T)
+        else:
+            rope_pos3 = pos.long().view(1, 1, T).expand(3, 1, T)
+        cos, sin = self.lm.rotary_emb(h.unsqueeze(0), rope_pos3)
         cos = cos[0]
         sin = sin[0]
 
@@ -1314,14 +1771,26 @@ class Qwen35Tpu(_FlideBackbone):
         else:
             final_reads = final_reads.to(device=self.device, dtype=torch.int32)
 
+        ids_dev = b.input_ids.to(self.device)
+        b_embeds = getattr(b, "embeds", None)
+        b_vision = getattr(b, "vision", None)
+        b_pos3 = getattr(b, "pos3", None)
+        inputs_embeds = None
+        if b_embeds is not None:
+            inputs_embeds = b_embeds.to(self.device)
+        elif b_vision:
+            h_init = self.lm.embed_tokens(ids_dev.long())
+            inputs_embeds = self.encode_vision(ids_dev, h_init, list(b_vision))
+        pos3_dev = b_pos3.to(self.device) if b_pos3 is not None else None
+
         layer_reads = {k: v.to(self.device) for k, v in b.reads.items() if k is not _FINAL and k != 0}
         out = {}
         if 0 in b.reads:
-            emb = self.lm.embed_tokens(b.input_ids.to(self.device).long())
+            emb = inputs_embeds if inputs_embeds is not None else self.lm.embed_tokens(ids_dev.long())
             out[0] = emb.index_select(0, b.reads[0].to(self.device).long())
 
         h_final = self.forward_flat_tensors(
-            b.input_ids.to(self.device),
+            ids_dev,
             b.positions.to(self.device),
             ranges,
             p_cu_t,
@@ -1332,6 +1801,8 @@ class Qwen35Tpu(_FlideBackbone):
             b_h0_t,
             torch.tensor([n_b], dtype=torch.int32, device=self.device),
             final_reads,
+            inputs_embeds=inputs_embeds,
+            pos3=pos3_dev,
             return_all_layers=layer_reads if layer_reads else None,
         )
         out.update(layer_reads)

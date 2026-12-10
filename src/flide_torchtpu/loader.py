@@ -119,6 +119,23 @@ def is_fp8_target(name: str) -> bool:
     return "visual" not in name and _FP8_TARGET_RE.search(name) is not None
 
 
+def is_vision_enabled(enable_vision: bool | None = None, *, config: Any = None) -> bool:
+    """Return True when Qwen3.5 vision weights should be loaded.
+
+    Enabled by default whenever `config` has `vision_config`, with opt-out via
+    `enable_vision=False` or `FLIDE_TPU_DISABLE_VISION=1`.
+    """
+    if enable_vision is False:
+        return False
+    if enable_vision is True:
+        return True
+    if os.environ.get("FLIDE_TPU_DISABLE_VISION", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    if config is None:
+        return True
+    return getattr(config, "vision_config", None) is not None
+
+
 @torch.inference_mode()
 def load_qwen35_weights(
     model: torch.nn.Module,
@@ -179,8 +196,8 @@ def load_qwen35_weights(
                     else:
                         src = src.to(dtype)
 
-                    # Apply TP cut if active
-                    if cuts is not None:
+                    # Apply TP cut if active (never slice vision tower weights)
+                    if cuts is not None and "visual" not in name:
                         m = where_re.search(name)
                         if m is not None:
                             li, sub = int(m.group(1)), m.group(2)
@@ -225,12 +242,30 @@ def load_qwen35_weights(
     # Re-instantiate rotary_emb on CPU (never torch.empty!) so inv_freq is exact float32, then move to device
     inner = getattr(model, "model", model)
     lm_mod = getattr(inner, "language_model", inner)
+    reinit_rotary_mods: set[int] = set()
     if hasattr(lm_mod, "rotary_emb") and hasattr(lm_mod, "config"):
         rot_cls = type(lm_mod.rotary_emb)
         try:
             lm_mod.rotary_emb = rot_cls(config=lm_mod.config, device="cpu").to(device)
         except TypeError:
             lm_mod.rotary_emb = rot_cls(lm_mod.config).to(device)
+        reinit_rotary_mods.add(id(lm_mod.rotary_emb))
+
+    vis_mod = getattr(inner, "visual", None)
+    if vis_mod is not None:
+        for rot_attr in ("rotary_emb", "rotary_pos_emb"):
+            vis_rot = getattr(vis_mod, rot_attr, None)
+            if vis_rot is not None:
+                rot_cls = type(vis_rot)
+                inv_b = vis_rot._buffers.get("inv_freq")
+                if inv_b is not None and inv_b.is_meta:
+                    rot_dim = int(inv_b.shape[0]) * 2
+                    try:
+                        new_rot = rot_cls(rot_dim).to(device)
+                    except TypeError:
+                        new_rot = rot_cls(config=getattr(vis_mod, "config", None)).to(device)
+                    setattr(vis_mod, rot_attr, new_rot)
+                    reinit_rotary_mods.add(id(new_rot))
 
     # Materialize any other remaining meta buffers on CPU with zeros before _init_weights
     for mod in model.modules():
@@ -242,7 +277,7 @@ def load_qwen35_weights(
     if init_fn is not None:
         for mod in model.modules():
             if getattr(mod, "_non_persistent_buffers_set", None) and next(mod.parameters(recurse=False), None) is None:
-                if mod is getattr(lm_mod, "rotary_emb", None):
+                if id(mod) in reinit_rotary_mods:
                     continue
                 init_fn(mod)
 

@@ -23,7 +23,11 @@ from ..radix_arena import is_prefix_tree_enabled
 
 log = logging.getLogger("flide_torchtpu.graphs")
 
-TPU_FLAT_LADDER: tuple[int, ...] = (512, 1024, 2048, 4096, 8192, 16384, 20480)
+TPU_FLAT_LADDER: tuple[int, ...] = (
+    256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 10240, 12288, 16384, 20480
+)
+FLAT_LADDER: tuple[int, ...] = TPU_FLAT_LADDER
+TREE_LADDER: tuple[int, ...] = TPU_FLAT_LADDER
 P_MAX = 64
 B_MAX = 256
 R_MAX = 1024
@@ -83,16 +87,23 @@ class TpuRequestGraphs:
             self.experimental_prefix_tree = is_prefix_tree_enabled()
         self.graphs: dict[tuple[str, int], Any] = {}
         self.failed: set[tuple[str, int]] = set()
+        self.media = bool(getattr(bb, "vision_tower", None) is not None)
         self._compiled_fn = None
+        self._media_compiled_fn = None
         self._tree_compiled_fn = None
+        self._tree_media_compiled_fn = None
 
         if is_tpu_device(self.device):
             configure_dynamo_for_tpu(cache_limit=64)
             self._compiled_fn = torch.compile(self._forward_step, backend="tpu", dynamic=False)
+            self._media_compiled_fn = torch.compile(self._forward_media_step, backend="tpu", dynamic=False)
             self._tree_compiled_fn = torch.compile(self._forward_tree_step, backend="tpu", dynamic=False)
+            self._tree_media_compiled_fn = torch.compile(self._forward_tree_media_step, backend="tpu", dynamic=False)
         else:
             self._compiled_fn = self._forward_step
+            self._media_compiled_fn = self._forward_media_step
             self._tree_compiled_fn = self._forward_tree_step
+            self._tree_media_compiled_fn = self._forward_tree_media_step
 
     @property
     def radix_arena(self):
@@ -122,6 +133,31 @@ class TpuRequestGraphs:
             reads,
         )
 
+    def _forward_media_step(
+        self,
+        inputs_embeds: torch.Tensor,
+        pos3: torch.Tensor,
+        ranges: torch.Tensor,
+        prefix_cu: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        n_prefixes: torch.Tensor,
+        branch_cu: torch.Tensor,
+        branch_lens: torch.Tensor,
+        branch_h0: torch.Tensor,
+        n_branches: torch.Tensor,
+        reads: torch.Tensor,
+    ) -> torch.Tensor:
+        T = inputs_embeds.shape[0]
+        dummy = torch.zeros(T, dtype=torch.int32, device=inputs_embeds.device)
+        return self.bb.forward_flat_tensors(
+            dummy, dummy, ranges,
+            prefix_cu, prefix_lens, n_prefixes,
+            branch_cu, branch_lens, branch_h0, n_branches,
+            reads,
+            inputs_embeds=inputs_embeds,
+            pos3=pos3,
+        )
+
     def _forward_tree_step(
         self,
         ids: torch.Tensor,
@@ -142,6 +178,32 @@ class TpuRequestGraphs:
             lvl_seg_cu, lvl_seg_lens, lvl_n_segs,
             lvl_read_idx, lvl_write_idx, lvl_skip_wb,
             reads,
+        )
+
+    def _forward_tree_media_step(
+        self,
+        inputs_embeds: torch.Tensor,
+        pos3: torch.Tensor,
+        ranges: torch.Tensor,
+        page_table: torch.Tensor,
+        kv_write_idx: torch.Tensor,
+        lvl_seg_cu: torch.Tensor,
+        lvl_seg_lens: torch.Tensor,
+        lvl_n_segs: torch.Tensor,
+        lvl_read_idx: torch.Tensor,
+        lvl_write_idx: torch.Tensor,
+        lvl_skip_wb: torch.Tensor,
+        reads: torch.Tensor,
+    ) -> torch.Tensor:
+        T = inputs_embeds.shape[0]
+        dummy = torch.zeros(T, dtype=torch.int32, device=inputs_embeds.device)
+        return self.bb.forward_tree_tensors(
+            dummy, dummy, ranges, page_table, kv_write_idx,
+            lvl_seg_cu, lvl_seg_lens, lvl_n_segs,
+            lvl_read_idx, lvl_write_idx, lvl_skip_wb,
+            reads,
+            inputs_embeds=inputs_embeds,
+            pos3=pos3,
         )
 
     @staticmethod
@@ -325,8 +387,107 @@ class TpuRequestGraphs:
     def capture_all(self, log_fn=None, max_tokens: int | None = None) -> None:
         self.capture_flat(log_fn=log_fn, max_tokens=max_tokens)
 
-    def capture_tree(self, log_fn=None, max_tokens: int | None = None) -> None:
-        """Initialize `TPURadixKVArena` and warm up the static-bucket compiled prefix-tree step on TPU."""
+    @staticmethod
+    def _is_vision_dict(obj: Any) -> bool:
+        return isinstance(obj, dict) and any(
+            k in obj for k in ("pixel_values", "pixel_values_u8", "pixel_images_u8", "pixel_values_videos", "image_grid_thw", "video_grid_thw")
+        )
+
+    @classmethod
+    def _has_req_media(cls, reqs: list, media: Any = None, vision: Any = None) -> bool:
+        if vision is not None and any(v is not None for v in vision):
+            return True
+        if media is not None and isinstance(media, (list, tuple)) and any(cls._is_vision_dict(m) for m in media):
+            return True
+        for req in reqs:
+            if len(req) > 2 and req[2] is not None:
+                return True
+        return False
+
+    @classmethod
+    def _has_unsupported_branch_media(cls, media: Any) -> bool:
+        if media is None:
+            return False
+        if isinstance(media, (list, tuple)):
+            return any(m is not None and not cls._is_vision_dict(m) for m in media)
+        return not cls._is_vision_dict(media)
+
+    def _stage_flat_media(
+        self,
+        reqs: list,
+        T: int,
+        *,
+        vision: list | None = None,
+        positions: list | None = None,
+    ) -> tuple[tuple[torch.Tensor, ...], int]:
+        """Stage a multimodal flat round into `(inputs_embeds, pos3, ranges, ...)` of static length T."""
+        base_tensors, nread = self._stage_flat(reqs, T)
+        ids_t, pos_t, *rest = base_tensors
+        dev = self.device
+        pos3_np = np.broadcast_to(pos_t.cpu().numpy()[None, :], (3, T)).copy()
+        h_emb = self.bb.lm.embed_tokens(ids_t.long()).clone()
+
+        # Normalize request layout identical to _stage_flat so offsets match 1:1
+        items = []
+        for j, req in enumerate(reqs):
+            pre, sufs = list(req[0]), [list(s) for s in req[1]]
+            raw_m = req[2] if len(req) > 2 else None
+            v_dict, v_pos3, v_off = None, None, 0
+            if isinstance(raw_m, tuple) and len(raw_m) >= 3:
+                v_dict, v_pos3, v_off = raw_m[0], raw_m[1], int(raw_m[2] or 0)
+            elif isinstance(raw_m, dict):
+                v_dict = raw_m
+                v_pos3 = raw_m.get("positions")
+                v_off = int(raw_m.get("offset", 0) or 0)
+            if vision is not None and j < len(vision) and vision[j] is not None:
+                v_dict = vision[j]
+            if positions is not None and j < len(positions) and positions[j] is not None:
+                p_arg = positions[j]
+                if isinstance(p_arg, tuple) and len(p_arg) == 2:
+                    v_pos3, v_off = p_arg[0], int(p_arg[1] or 0)
+                else:
+                    v_pos3 = p_arg
+            if v_dict is not None and v_pos3 is None:
+                v_pos3, v_off = self.bb.vision_positions(pre, v_dict)
+            if len(sufs) == 1:
+                items.append((pre + sufs[0], [], len(pre), v_dict, v_pos3, v_off))
+            else:
+                items.append((pre, sufs, len(pre), v_dict, v_pos3, v_off))
+
+        at = 0
+        for seq, _, p_len, v_dict, v_pos3, v_off in items:
+            n = len(seq)
+            if v_pos3 is not None:
+                rp3 = np.asarray(v_pos3, dtype=np.int32).reshape(3, p_len)
+                pos3_np[:, at : at + p_len] = rp3
+                if n > p_len:
+                    tail = np.arange(p_len + v_off, n + v_off, dtype=np.int32)
+                    pos3_np[:, at + p_len : at + n] = tail[None, :]
+            if v_dict is not None:
+                h_emb[at : at + n] = self.bb.encode_vision(
+                    ids_t[at : at + n], h_emb[at : at + n], [v_dict], host_ids=seq
+                )
+            at += n
+
+        for seq, sufs, _, _, _, v_off in items:
+            n = len(seq)
+            for sfx in sufs:
+                m = len(sfx)
+                if m > 0:
+                    pos3_np[:, at : at + m] = (np.arange(m, dtype=np.int32) + n + v_off)[None, :]
+                at += m
+
+        pos3_t = torch.from_numpy(pos3_np).to(dev)
+        return (h_emb, pos3_t, *rest), nread
+
+    def capture_tree(
+        self,
+        log_fn=None,
+        max_tokens: int | None = None,
+        *,
+        rungs: tuple[int, ...] | list[int] | None = None,
+    ) -> None:
+        """Initialize `TPURadixKVArena` and pre-warm ALL configured tree rungs up to `max_tokens` on TPU."""
         if not self.experimental_prefix_tree:
             return
         if getattr(self.bb, "radix_arena", None) is None and hasattr(self.bb, "init_radix_arena"):
@@ -341,10 +502,14 @@ class TpuRequestGraphs:
             s_max = max(self.p_max, self.b_max)
             r_max = self.r_max
             p_bucket = 16
-            rungs = [T for T in self.flat_ladder if max_tokens is None or T <= max_tokens]
+            target_rungs = (
+                list(rungs)
+                if rungs is not None
+                else [T for T in self.flat_ladder if max_tokens is None or T <= max_tokens]
+            )
             compiled = 0
             dev = self.device
-            for T in rungs[:1]:
+            for T in target_rungs:
                 try:
                     out = self._tree_compiled_fn(
                         torch.zeros(T, dtype=torch.int32, device=dev),
@@ -379,42 +544,161 @@ class TpuRequestGraphs:
         return self.bb.radix_apply_step_plan(plan_or_flat)
 
     @torch.inference_mode()
-    def run_tree(self, reqs: list, media: Any = None) -> torch.Tensor | None:
-        """Execute causal text requests through `Qwen35Tpu.forward_tree` when prefix-tree mode is active."""
+    def run_tree(
+        self,
+        reqs: list,
+        media: Any = None,
+        *,
+        media_keys: Any = None,
+        vision: Any = None,
+        positions: Any = None,
+        media_key_page_size: int = 64,
+    ) -> torch.Tensor | None:
+        """Execute causal text or multimodal requests through `Qwen35Tpu.forward_tree` when prefix-tree mode is active."""
         if not self.experimental_prefix_tree:
             return None
-        if media is not None and not (
-            isinstance(media, (list, tuple)) and all(m is None for m in media)
-        ):
+        if self._has_unsupported_branch_media(media):
             return None
         if not hasattr(self.bb, "forward_tree"):
             return None
+        eff_vision = vision
+        if eff_vision is None and media is not None:
+            if isinstance(media, (list, tuple)) and any(self._is_vision_dict(m) for m in media):
+                eff_vision = list(media)
+            elif self._is_vision_dict(media):
+                eff_vision = [media]
         return self.bb.forward_tree(
             reqs,
             flat_ladder=self.flat_ladder,
             s_max=max(self.p_max, self.b_max),
             r_max=self.r_max,
             step_fn=self._tree_compiled_fn,
+            media_step_fn=self._tree_media_compiled_fn,
+            vision=eff_vision,
+            positions=positions,
+            media_keys=media_keys,
+            media_key_page_size=media_key_page_size,
         )
 
+    def _split_flat_batches(self, reqs: list, max_tokens: int) -> list[list] | None:
+        """Greedily partition `reqs` into VMEM-safe sub-batches that each fit `flat_shape` and `max_tokens`."""
+        batches: list[list] = []
+        cur: list = []
+        cur_tok = 0
+        for req in reqs:
+            tok_r = self.flat_cost(req)[0]
+            if tok_r > max_tokens or self.flat_shape([req]) is None:
+                return None
+            if cur and (cur_tok + tok_r > max_tokens or self.flat_shape(cur + [req]) is None):
+                batches.append(cur)
+                cur = [req]
+                cur_tok = tok_r
+            else:
+                cur.append(req)
+                cur_tok += tok_r
+        if cur:
+            batches.append(cur)
+        return batches
+
     @torch.inference_mode()
-    def run_flat(self, reqs: list, media: Any = None) -> torch.Tensor | None:
-        if media is not None and not (
-            isinstance(media, (list, tuple)) and all(m is None for m in media)
-        ):
+    def run_flat(
+        self,
+        reqs: list,
+        media: Any = None,
+        *,
+        media_keys: Any = None,
+        vision: Any = None,
+        positions: Any = None,
+        media_key_page_size: int = 64,
+    ) -> torch.Tensor | None:
+        if self._has_unsupported_branch_media(media):
             return None
         if self.experimental_prefix_tree and self.radix_arena is not None:
-            out_tree = self.run_tree(reqs, media=media)
+            out_tree = self.run_tree(
+                reqs,
+                media=media,
+                media_keys=media_keys,
+                vision=vision,
+                positions=positions,
+                media_key_page_size=media_key_page_size,
+            )
             if out_tree is not None:
                 return out_tree
+
+        has_mm = self._has_req_media(reqs, media=media, vision=vision)
+        if has_mm and not self.media:
+            return None
+
+        max_safe = self.bb.max_safe_flat_tokens() if hasattr(self.bb, "max_safe_flat_tokens") else None
+        eff_cap = min(self.flat_max, max_safe) if max_safe is not None else self.flat_max
+        total_tok = sum(self.flat_cost(r)[0] for r in reqs)
         T = self.flat_shape(reqs)
+
+        # VMEM-safe chunked round fallback when multi-request flat batch exceeds safe token budget
+        if len(reqs) > 1 and (T is None or total_tok > eff_cap):
+            sub_batches = self._split_flat_batches(reqs, eff_cap)
+            if sub_batches is None:
+                return None
+            parts: list[torch.Tensor] = []
+            offset = 0
+            for sub in sub_batches:
+                n_s = len(sub)
+                sub_media = media[offset : offset + n_s] if isinstance(media, (list, tuple)) else media
+                sub_mk = media_keys[offset : offset + n_s] if isinstance(media_keys, (list, tuple)) else media_keys
+                sub_vis = vision[offset : offset + n_s] if isinstance(vision, (list, tuple)) else vision
+                sub_pos = positions[offset : offset + n_s] if isinstance(positions, (list, tuple)) else positions
+                out_s = self.run_flat(
+                    sub,
+                    media=sub_media,
+                    media_keys=sub_mk,
+                    vision=sub_vis,
+                    positions=sub_pos,
+                    media_key_page_size=media_key_page_size,
+                )
+                if out_s is None:
+                    return None
+                parts.append(out_s)
+                offset += n_s
+            return torch.cat(parts, dim=0)
+
         if T is None:
             return None
+        if has_mm:
+            eff_vision = vision
+            if eff_vision is None and media is not None:
+                if isinstance(media, (list, tuple)) and any(self._is_vision_dict(m) for m in media):
+                    eff_vision = list(media)
+                elif self._is_vision_dict(media):
+                    eff_vision = [media]
+            tensors, nread = self._stage_flat_media(reqs, T, vision=eff_vision, positions=positions)
+            out = self._media_compiled_fn(*tensors)
+            return out[:nread]
+
         if not self.capture(("flat", T)):
             return None
         tensors, nread = self._stage_flat(reqs, T)
         out = self._compiled_fn(*tensors)
         return out[:nread]
+
+    @torch.inference_mode()
+    def run_media(
+        self,
+        prefix: list[int],
+        suffixes: list[list[int]],
+        vision: dict[str, Any],
+        positions: Any,
+        offset: int,
+        *,
+        media_keys: Any = None,
+        lazy: bool = True,
+    ) -> torch.Tensor | None:
+        """Flide `RequestGraphs.run_media` contract for multimodal prefixes (with optional `media_keys`)."""
+        del lazy
+        if not self.media:
+            return None
+        req = (prefix, suffixes, (vision, positions, int(offset)))
+        mk_arg = [media_keys] if media_keys is not None else None
+        return self.run_flat([req], media_keys=mk_arg)
 
     @torch.inference_mode()
     def run(self, prefix: list[int], suffixes: list[list[int]], lazy: bool = True) -> torch.Tensor | None:
