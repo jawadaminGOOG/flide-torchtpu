@@ -1256,6 +1256,8 @@ def test_batch_invariant_propagation_flide_settings_and_serve_dist(monkeypatch):
     monkeypatch.setitem(sys.modules, "flide.runtime.online", fake_online)
     monkeypatch.setitem(sys.modules, "flide.formats", fake_formats)
     monkeypatch.setattr(flide, "formats", fake_formats, raising=False)
+    if "flide.runtime" in sys.modules:
+        monkeypatch.setattr(sys.modules["flide.runtime"], "online", fake_online, raising=False)
     monkeypatch.setattr(cli_mod, "resolve_device", lambda _d: torch.device("cpu"))
     monkeypatch.setattr(cli_mod, "import_flide_pack", lambda: (lambda x, _d: x))
 
@@ -2120,6 +2122,9 @@ def test_tp_launch_and_serve_dist_accept_prefix_tree_kwargs(monkeypatch):
     monkeypatch.setitem(sys.modules, "flide.formats", fake_formats)
     monkeypatch.setattr(flide, "formats", fake_formats, raising=False)
     monkeypatch.setattr(flide, "backbones", types.SimpleNamespace(get=lambda _t: _FakeAttachLoader), raising=False)
+    if "flide.runtime" in sys.modules:
+        monkeypatch.setattr(sys.modules["flide.runtime"], "online", fake_online, raising=False)
+        monkeypatch.setattr(sys.modules["flide.runtime"], "tp", fake_tp_mod, raising=False)
     monkeypatch.setattr(cli_mod, "resolve_device", lambda _d: torch.device("cpu"))
     monkeypatch.setattr(cli_mod, "import_flide_pack", lambda: (lambda x, _d: x))
     monkeypatch.setattr(cli_mod, "_TcpLink", lambda *a, **kw: _FakeDistLink())
