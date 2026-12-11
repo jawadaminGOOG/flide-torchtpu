@@ -46,15 +46,16 @@ def test_pep562_active_entrypoint_respects_backend(monkeypatch):
     from importlib.metadata import entry_points
     import flide_torchtpu.backbones as bb_mod
 
-    eps = list(entry_points(group="flide.backbones", name="qwen3_5_tpu"))
-    assert eps, "qwen3_5_tpu entry point missing from package metadata (check pyproject.toml)"
-    ep = eps[0]
-    monkeypatch.setenv("FLIDE_BACKEND", "tpu")
-    assert ep.load() is Qwen35Tpu
+    for ep_name in ("qwen3_5", "qwen3_5_text"):
+        eps = list(entry_points(group="flide.backbones", name=ep_name))
+        assert eps, f"{ep_name} entry point missing from package metadata (check pyproject.toml)"
+        ep = eps[0]
+        monkeypatch.setenv("FLIDE_BACKEND", "tpu")
+        assert ep.load() is Qwen35Tpu
 
-    monkeypatch.setenv("FLIDE_BACKEND", "cuda")
-    with pytest.raises(ImportError, match="flide-torchtpu inactive"):
-        ep.load()
+        monkeypatch.setenv("FLIDE_BACKEND", "cuda")
+        with pytest.raises(ImportError, match="flide-torchtpu inactive"):
+            ep.load()
 
     with pytest.raises(AttributeError):
         getattr(bb_mod, "NonExistentBackbone")

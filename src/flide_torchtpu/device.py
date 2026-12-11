@@ -17,9 +17,50 @@ def ensure_tpu_imported() -> bool:
     """Import torch_tpu lazily so PrivateUse1 'tpu' device type is registered."""
     try:
         import torch_tpu  # noqa: F401
+        install_flide_env_shim()
         return True
     except Exception:
         return False
+
+
+def install_flide_env_shim() -> None:
+    """Route Flide's `env.synchronize`/`env.empty_cache` on TPU through `torch.accelerator` instead of internal
+    `torch.tpu.synchronize()` (which newer `torch_tpu` builds restrict to PyTorch internals)."""
+    try:
+        from flide.runtime import env as flide_env
+    except Exception:
+        return
+    if getattr(flide_env, "_torchtpu_shimmed", False):
+        return
+    orig_sync = flide_env.synchronize
+    orig_empty = flide_env.empty_cache
+
+    def _sync(device) -> None:
+        if is_tpu_device(device):
+            synchronize(device)
+            return
+        orig_sync(device)
+
+    def _empty(device) -> None:
+        if is_tpu_device(device):
+            acc = getattr(torch, "accelerator", None)
+            if acc is not None and hasattr(acc, "empty_cache") and acc.is_available():
+                try:
+                    acc.empty_cache()
+                except Exception:
+                    pass
+            return
+        orig_empty(device)
+
+    flide_env.synchronize = _sync
+    flide_env.empty_cache = _empty
+    flide_env._torchtpu_shimmed = True
+    try:
+        from flide.runtime import engine as flide_engine
+        flide_engine.synchronize = _sync
+        flide_engine.empty_cache = _empty
+    except Exception:
+        pass
 
 
 def is_tpu_device(device: str | torch.device) -> bool:
@@ -160,13 +201,23 @@ class _TpuLink:
             p.join(timeout=30)
 
 
+MIRRORED_BACKBONE_CALLS = {
+    "init_radix_arena",
+    "radix_apply_step_plan",
+    "forward_tree",
+}
+
 MIRRORED_GRAPH_CALLS = {
     "run",
     "run_flat",
+    "run_media",
+    "run_tree",
     "capture",
     "capture_all",
     "capture_flat",
+    "capture_tree",
     "reset",
+    "radix_apply_step_plan",
 }
 
 
@@ -174,7 +225,7 @@ class TpuTPBackbone(_TpuMirror):
     """Rank-0 TP backbone wrapper mirroring calls to TorchTPU worker processes."""
 
     def __init__(self, local: Any, link: _TpuLink):
-        super().__init__(local, "bb", (), link)
+        super().__init__(local, "bb", MIRRORED_BACKBONE_CALLS, link)
         object.__setattr__(self, "_graphs", None)
 
     def forward(self, b, pad_to: int | None = None):
@@ -203,6 +254,16 @@ def _tpu_tp_worker(rank: int, size: int, port: int, model_type: str, model_dir: 
     from .cli import install_flide_tpu_shims
     install_flide_tpu_shims()
     from flide import backbones
+    try:
+        import flide.settings as flide_settings
+        if options.get("batch_invariant"):
+            flide_settings.batch_invariant = True
+        if "experimental_prefix_tree" in options and hasattr(flide_settings, "experimental_prefix_tree"):
+            flide_settings.experimental_prefix_tree = bool(options["experimental_prefix_tree"])
+        if "session_mark_dtype" in options and hasattr(flide_settings, "session_mark_dtype"):
+            flide_settings.session_mark_dtype = str(options["session_mark_dtype"])
+    except ImportError:
+        pass
     pack = import_flide_pack()
 
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s tpu-tp{rank} %(name)s %(message)s")
@@ -233,12 +294,46 @@ def _tpu_tp_worker(rank: int, size: int, port: int, model_type: str, model_dir: 
                 raise
 
 
-def launch_tpu_tp(model_type: str, model_dir: str, device: str, dtype: str,
-                  size: int, options: dict, tp_group: Any = None) -> TpuTPBackbone:
+def launch_tpu_tp(
+    model_type: str,
+    model_dir: str,
+    device: str,
+    dtype: str,
+    size: int,
+    options: dict,
+    tp_group: Any = None,
+    experimental_prefix_tree: bool | None = None,
+    session_mark_dtype: str | None = None,
+    **_extra,
+) -> TpuTPBackbone:
     """Launch `size` TorchTPU TP workers (rank 0 in current process, ranks 1..size-1 spawned)."""
+    del _extra
     if size < 1:
         raise ValueError(f"TP size must be >= 1, got {size}")
     opts = dict(options)
+    if experimental_prefix_tree is not None and "experimental_prefix_tree" not in opts:
+        opts["experimental_prefix_tree"] = bool(experimental_prefix_tree)
+    if session_mark_dtype is not None and "session_mark_dtype" not in opts:
+        opts["session_mark_dtype"] = str(session_mark_dtype)
+    try:
+        import flide.settings as flide_settings
+        if "batch_invariant" not in opts and bool(getattr(flide_settings, "batch_invariant", False)):
+            opts["batch_invariant"] = True
+        if (
+            experimental_prefix_tree is None
+            and "experimental_prefix_tree" not in opts
+            and bool(getattr(flide_settings, "experimental_prefix_tree", False))
+        ):
+            opts["experimental_prefix_tree"] = True
+        if (
+            session_mark_dtype is None
+            and "session_mark_dtype" not in opts
+            and getattr(flide_settings, "session_mark_dtype", None) is not None
+        ):
+            opts["session_mark_dtype"] = str(flide_settings.session_mark_dtype)
+    except ImportError:
+        pass
+    opts.pop("tp", None)
     opts_group = opts.pop("tp_group", None)
     if tp_group is not None or opts_group is not None:
         raise ValueError(

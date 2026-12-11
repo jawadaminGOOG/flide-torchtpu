@@ -34,8 +34,11 @@ Incoming multi-question decision requests are packed into a single flat token st
 ### Layer 2: Block-Sparse Fork Attention on TPU Mosaic
 Full-attention layers execute on a custom Mosaic Pallas kernel tailored to dual-span fork visibility (shared prefix span plus causal self-branch span). A scalar-memory tile planner skips both DMA transfers and matrix-unit compute on empty cross-request and padding tiles while reusing loaded key-value tiles across each GQA query-head group—delivering `4.42x–9.53x` faster attention than a dense scan reference on Cloud TPU v7x.
 
-### Layer 3: Dual-Path Two-Pass Gated DeltaNet
-Hybrid linear-attention layers process all shared prefixes in Pass 1, copy each branch's parent convolution and recurrent states into distinct private branch slots so siblings never clobber one another, and execute all branch suffixes in Pass 2. When `vllm-torchtpu` is installed, the plugin automatically dispatches to its fused Pallas GDN v3 kernel; otherwise, it falls back cleanly to a standalone pure-JAX chunked solver with exact triangular solves and constant compile time up to twenty thousand tokens.
+### Layer 3: Self-Contained Custom Mosaic Pallas GDN & Prefix-Tree Forking
+Hybrid linear-attention layers support both the default two-pass flat path and an opt-in **experimental prefix-tree & Patricia `RadixKVArena` path** (`FLIDE_TPU_PREFIX_TREE=1`):
+- **Custom Mosaic Pallas GDN (`kernels/gdn_pallas/` + `kernels/registry.py`):** Self-contained Pallas kernel plugin with zero runtime dependency on `vllm-torchtpu`, native read-only parent slot indexing (`read_state_indices` / `write_state_indices`), leaf `skip_writeback`, 128-token checkpoints (`fp32` default; opt-in `bf16` expands fixed-budget page capacity `+66–70%`), and automatic head-group VMEM tiling (`hg=12` for 48-head `kev-27b`). Measured `0.498 ms` (`OneJev1.6-4B`, 32 heads) and `0.674 ms` (`kev-27b`, 48 heads) with `max_s_diff = 0.000000` on Cloud TPU v7x.
+- **Native TPU Vision Tower (`backbones/qwen35_vision.py`):** Runs Qwen3.5 vision embeddings directly on TPU with `VisionEmbeddingCache`, 3-axis M-RoPE (`pos3`), and 64→128 `media_keys` re-bucketing so cached screenshots skip repeated ViT execution with zero cross-image aliasing.
+- **Dense 128-Aligned Bucket Ladder:** Replaces coarse power-of-2 buckets with a dense 128-aligned ladder (`<= 25%` max padding waste) and zero-cost compaction of empty tree levels.
 
 ### Layer 4: Multi-Chip Tensor Parallelism, Data Parallelism, and Experimental FP8
 A distributed launcher coordinates disjoint tensor-parallel groups and independent data-parallel replicas over standard PyTorch distributed primitives. On memory-constrained 16 GB Cloud TPU v5e chips, automatic KV-head replication and headless vocabulary-parallel embeddings enable eight-chip serving of 27-billion-parameter models. An experimental row-wise FP8 path is also included for research and quantization testing.[^fp8]
@@ -67,6 +70,17 @@ All results below were measured end-to-end with [DecisionX](https://github.com/j
 | `OmniJev/OneJev1.6-4B` | **flide-torchtpu 0.3.0** (Cloud TPU v5e) | `TP=1 DP=4` | 29.0 d/s/c | 29.7 d/s/c | 11.0 d/s/c | 17.79x | 91.0% |
 | `jaredpalmer/kev-27b` | **flide-torchtpu 0.2.0** (Cloud TPU v6e) | `TP=4 DP=1` | 12.8 d/s/c | 13.0 d/s/c | 5.12 d/s/c | 17.80x | 99.0% |
 | `jaredpalmer/kev-27b` | **flide-torchtpu 0.3.0** (Cloud TPU v5e) | `TP=8 DP=1` | 3.96 d/s/c | 3.31 d/s/c | 1.52 d/s/c | 18.72x | 99.0% |
+
+### Experimental Prefix-Tree & Multimodal Results on Cloud TPU v7x (`FLIDE_TPU_PREFIX_TREE=1`)
+
+Measured with `DecisionX v0.4` (`W4` 8-doc shared-rubric burst, `W5` 8-step agent + edit, `W6` live multimodal GUI agent via `TpuVisionTower`):
+
+| Model (`BF16`) | TPU v7x Scope | W4 Baseline | W4 Tree Cold | W4 Tree Warm | W4 Parity (`fp32` / `bf16`) | W5 / W6 Highlight |
+| :--- | :--- | ---: | ---: | ---: | :---: | :--- |
+| `OmniJev/OneJev1.6-0.8B` | 0.5 chip (1 core) | 102.6 d/s (`389.9 ms`) | **167.6 d/s** (`1.63x`) | **623.8 d/s** (`64.1 ms`, **6.08x**) | `0.0082` (`0` flips) / `0.0088` (`0` flips) | `+66%` arena pages in `bf16` (`746 → 1237`) |
+| `OmniJev/OneJev1.6-4B` | 0.5 chip (1 core) | 21.0 d/s (`1900.8 ms`) | **62.4 d/s** (`2.96x`) | **235.5 d/s** (`169.9 ms`, **11.19x**) | `0.0046` (`0` flips) / `0.0052` (`0` flips) | W5 `1.43x` faster (`0` flips); **W6 cached screenshot `19.8 ms` (`2.20x` faster, `0.0025` parity vs H100)** |
+| `OmniJev/OneJev1.6-4B` | **Full 1 chip (`DP=2`)** | 30.3 d/s (`2638.7 ms`) | **72.0 d/s** (`2.38x`) | **282.6 d/s** (`283.1 ms`, **9.32x**) | `1.84x` dual-core scaling vs 1-core v1 | 2 TensorCores (`tpu:0 + tpu:1`) active in parallel |
+| `jaredpalmer/kev-27b` | Custom `gdn_pallas` (`T=512`) | — | — | `0.674 ms` / layer | `max_s_diff = 0.000000` | 48-head VMEM-tiled (`hg=12`, zero OOM); `T=58,289` SMEM guard verified |
 
 [^fp8]: Dynamic per-token FP8 measured `max TVD = 0.0277` on TPU v7x (`0.0321–0.0401` on B200), above DecisionX's `0.02` Gate 1 threshold; treat FP8 as experimental.
 [^shim]: Peaks are closed-loop. v0.1 TPU numbers were collected through `flide-tpu serve-dist` (applying `flide==0.1.22` shims including disabling `eager_tokens` and packed warmup) with `FLIDE_TPU_FLAT_LADDER=1024,2048,4096,8192,20480` and `trials=1`. The B200 baseline ran seam-patched `flide 0.1.22` for same-version parity with TPU.
@@ -110,7 +124,8 @@ python3 -m torch.distributed.run --nproc_per_node=8 \
 - **Backbone entry point:** `flide_torchtpu.backbones.qwen35.Qwen35Tpu` (`qwen3_5`, `qwen3_5_text` — supporting `OmniJev/OneJev1.6-4B`, `jaredpalmer/kev-27b`, `Drex`, `JevAny`, and Qwen3.5 families).
 - **Bucket ladder & capacity env vars:** `FLIDE_TPU_FLAT_LADDER` (default `512..20480`), `FLIDE_TPU_P_MAX`, `FLIDE_TPU_B_MAX`, `FLIDE_TPU_R_MAX`.
 - **Attention kernel env vars:** `FLIDE_TPU_ATTN_BQ` (`256`), `FLIDE_TPU_ATTN_BK` (`512`), `FLIDE_TPU_FORK_ATTN` (`pallas` default or `scan` debug reference; Pallas measured `1.00 ms` vs. `9.55 ms` at `T=8192` with `89.1%` block skip, and `11.23 ms` vs. `49.63 ms` at `T=20480` on TPU v7x).
-- **GDN dispatch:** `flide_torchtpu.kernels.gdn` auto-dispatches to `vllm_torchtpu.kernels.gdn.v3.wrapper.fused_conv1d_gdn` when installed, or standalone JAX `while_loop` + `solve_triangular`.
+- **GDN dispatch:** `flide_torchtpu.kernels.gdn_pallas` (self-contained custom Mosaic Pallas kernel, default for prefix-tree execution, zero `vllm-torchtpu` dependency; `FLIDE_TPU_GDN_TREE_BACKEND=pallas|jax`); default 2-pass flat path guards `vllm_torchtpu` `pallas_v3` at `T <= 32768` to prevent 1 MiB TPU SMEM overflow.
+- **Experimental prefix-tree & vision env vars:** `FLIDE_TPU_PREFIX_TREE=1` (opt-in Patricia `RadixKVArena` + 3-span `paged_3span_attention`, default `0`), `FLIDE_TPU_SESSION_MARK_DTYPE=fp32|bf16` (default `fp32`), `FLIDE_TPU_RADIX_BUDGET_GB` (fixed HBM budget), `FLIDE_TPU_DISABLE_VISION=0|1` (native `TpuVisionTower` toggle).
 - **Experimental FP8:** `flide_torchtpu.kernels.fp8` (`float8_e4m3fn` per-output-row weight + dynamic per-token activation, keeping `in_proj_a`/`in_proj_b` in BF16).
 
 ### Design Documents & Upstream Artifacts
